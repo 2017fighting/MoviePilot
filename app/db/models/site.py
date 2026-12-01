@@ -37,7 +37,8 @@ class Site(Base):
     apikey: Mapped[Optional[str]] = mapped_column(String)
     # 站点接口认证使用的令牌。
     token: Mapped[Optional[str]] = mapped_column(String)
-    # 是否使用代理 0-否，1-是
+    # 是否使用代理 0-否，1-是。0 是用户明确直连：浏览器仿真与 cfsolve 真的直连，不回退全局代理；
+    # 1 或未指定时按入参形状解析，入参为空再回退全局代理
     proxy: Mapped[Optional[int]] = mapped_column(Integer)
     # 过滤规则
     filter: Mapped[Optional[str]] = mapped_column(String)

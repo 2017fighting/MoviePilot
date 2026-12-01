@@ -12,7 +12,12 @@ import pytest
 from app.adapters.network.browser import PlaywrightHelper
 from app.adapters.network.cfsolve import resolve_proxy
 from app.application.security.cookie import CookieHelper
+from app.runtime.config import Settings
 from tests.support.browser.contexts import _FakeContext, _FakePage
+
+_PROXY_ENV_NAMES = (
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+)
 
 
 class _Settings:
@@ -113,6 +118,66 @@ def test_resolve_proxy_returns_direct_without_any_proxy(settings_reader: _Settin
     settings_reader.values["PROXY"] = None
 
     assert resolve_proxy(None, True) == "direct"
+
+
+@pytest.fixture
+def production_settings_reader(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    """
+    按生产组合根的登记方式（`getattr(settings, key)`）让 cfsolve 适配器读取一份隔离的配置。
+
+    `PROXY_HOST` 留空、清空全部代理环境变量，让 `PROXY` 属性的取值只由用例显式设置的环境变量决定。
+
+    :param monkeypatch: pytest 提供的可撤销替换工具
+    :return: 本用例独享的配置实例，未写进任何配置文件
+    """
+    for name in _PROXY_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    config = Settings(PROXY_HOST=None)
+    monkeypatch.setattr(
+        "app.adapters.network.cfsolve.get_runtime_setting", lambda key: getattr(config, key)
+    )
+    return config
+
+
+def test_resolve_proxy_falls_back_to_proxy_environment_variables(
+    monkeypatch: pytest.MonkeyPatch, production_settings_reader: Settings,
+) -> None:
+    """
+    未配置 `PROXY_HOST` 时，全局回退取 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，与 `config.PROXY` 一致。
+    """
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-https:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://env-http:7891")
+
+    assert production_settings_reader.PROXY_HOST is None
+    assert resolve_proxy(None, None) == "http://env-https:7890"
+    assert resolve_proxy({}, True) == "http://env-https:7890"
+
+    monkeypatch.delenv("HTTPS_PROXY")
+    assert resolve_proxy(None, None) == "http://env-http:7891"
+
+
+def test_resolve_proxy_explicit_direct_ignores_proxy_environment_variables(
+    monkeypatch: pytest.MonkeyPatch, production_settings_reader: Settings,
+) -> None:
+    """
+    站点明确不使用代理时直连，即使环境变量里配了代理也不回退。
+    """
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-https:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://env-http:7891")
+
+    assert resolve_proxy(None, False) == "direct"
+    assert resolve_proxy({"server": "http://127.0.0.1:7890"}, False) == "direct"
+
+
+def test_resolve_proxy_direct_without_proxy_environment_variables(
+    monkeypatch: pytest.MonkeyPatch, production_settings_reader: Settings,
+) -> None:
+    """
+    `PROXY_HOST` 与代理环境变量都没有时，全局回退为空，按直连处理。
+    """
+    assert production_settings_reader.PROXY is None
+
+    assert resolve_proxy(None, None) == "direct"
 
 
 @pytest.mark.parametrize(

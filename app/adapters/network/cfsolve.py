@@ -25,6 +25,8 @@ _MIN_SOLVE_TIMEOUT_MS = 35000
 _MAX_SOLVE_TIMEOUT_MS = 180000
 _QUEUE_BUDGET_SECONDS = 30
 _HTTP_BUDGET_MARGIN_SECONDS = 5
+# 解盾走直连时的出口约束，ADR-0001 D10：只在该约束成立时解盾结果才可用于本端重取。
+_DIRECT_EGRESS_NOTE = "直连出口是 cfsolve 服务主机的出口，仅当服务与宿主同出口时成立"
 # 契约 §11 里已经提交了 clearance 表单、结果未知的错误码：绝不能回退或重发。
 _SUBMIT_UNKNOWN_CODE = "clearance_submit_unknown"
 # 无盾分支的错误码：服务确认页面不是挑战页。
@@ -213,7 +215,7 @@ def resolve_proxy(proxies: Optional[dict[str, Any]], use_proxy: Optional[bool]) 
     :return: 形如 `scheme://[user:pass@]host:port` 的代理串，或 `direct`
     """
     if use_proxy is False:
-        logger.debug("站点明确不使用代理，cfsolve 走直连；直连出口是 cfsolve 服务主机的出口")
+        logger.debug(f"站点明确不使用代理，cfsolve 走直连；{_DIRECT_EGRESS_NOTE}")
         return "direct"
     if proxies:
         server = proxies.get("server")
@@ -234,7 +236,7 @@ def resolve_proxy(proxies: Optional[dict[str, Any]], use_proxy: Optional[bool]) 
             value = global_proxies.get(key)
             if value:
                 return _normalize_proxy_url(str(value)) or str(value)
-    logger.debug("未配置任何代理，cfsolve 走直连；直连出口是 cfsolve 服务主机的出口")
+    logger.debug(f"未配置任何代理，cfsolve 走直连；{_DIRECT_EGRESS_NOTE}")
     return "direct"
 
 

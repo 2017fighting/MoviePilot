@@ -29,7 +29,11 @@ class Site(BaseModel):
     ua: Optional[str] = Field(default=None, description="站点请求使用的浏览器标识")
     apikey: Optional[str] = Field(default=None, description="站点接口访问密钥")
     token: Optional[str] = Field(default=None, description="认证令牌")
-    proxy: Optional[int] = Field(default=0, description="是否使用代理")
+    proxy: Optional[int] = Field(
+        default=0,
+        description="是否使用代理：0 表示站点明确直连，浏览器仿真与 cfsolve 真的直连，不回退全局代理；"
+                    "1 或未指定时按入参形状解析，入参为空再回退全局代理",
+    )
     filter: Optional[str] = Field(default=None, description="过滤规则")
     render: Optional[int] = Field(default=0, description="是否使用浏览器渲染站点页面，0 表示关闭")
     public: Optional[int] = Field(default=0, description="是否公开站点")
