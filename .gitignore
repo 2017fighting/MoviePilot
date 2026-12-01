@@ -49,3 +49,6 @@ docs/superpowers/
 # 保留本地前端构建产物目录，目录内产物不纳入仓库
 frontend-dist/*
 !frontend-dist/.gitkeep
+
+# 本地 markdown issue tracker（Agent 技能的 spec / ticket，本地协作产物）
+.scratch/
