@@ -247,7 +247,7 @@
       "source_file": "app/runtime/config.py"
     },
     "BROWSER_EMULATION": {
-      "description": "仿真类型：cloakbrowser 或 flaresolverr，其他值按 cloakbrowser 处理",
+      "description": "仿真类型：cloakbrowser / flaresolverr / cfsolve，其他值按 cloakbrowser 处理",
       "group": "sites",
       "source_file": "app/runtime/config.py"
     },
@@ -279,6 +279,26 @@
     "CACHE_REDIS_POOL_TIMEOUT": {
       "description": "Redis 连接池耗尽时等待可用连接的时间（秒）",
       "group": "cache",
+      "source_file": "app/runtime/config.py"
+    },
+    "CFSOLVE_MAX_TIMEOUT": {
+      "description": "单次解盾上限（秒）；留空或 0 时取站点超时，映射为毫秒后按服务端 35～180 秒钳制",
+      "group": "sites",
+      "source_file": "app/runtime/config.py"
+    },
+    "CFSOLVE_PROFILE": {
+      "description": "cfsolve 的解盾身份（profile 名，取值见服务 GET / 的 profiles）；留空视为未配置 cfsolve。cfsolve 模式下站点配置的 User-Agent 在那次读取里不生效，换身份请改这里",
+      "group": "sites",
+      "source_file": "app/runtime/config.py"
+    },
+    "CFSOLVE_TOKEN": {
+      "description": "cfsolve 服务的 Bearer token；服务端未设置 CFSOLVE_SERVER_TOKEN 时留空",
+      "group": "sites",
+      "source_file": "app/runtime/config.py"
+    },
+    "CFSOLVE_URL": {
+      "description": "cfsolve 服务地址；留空视为未配置 cfsolve。地址不得包含 query 或 fragment，令牌请填到 CFSOLVE_TOKEN。直连时解盾出口是 cfsolve 服务主机的出口，服务必须与 MoviePilot 同出口（同主机/同网络命名空间/同 NAT）",
+      "group": "sites",
       "source_file": "app/runtime/config.py"
     },
     "CLOAKBROWSER_CLOSE_TIMEOUT": {

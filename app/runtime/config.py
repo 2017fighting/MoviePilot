@@ -153,6 +153,21 @@ def _validate_rust_accel(value: Any) -> Optional[str]:
     return None
 
 
+def _validate_cfsolve_url(value: Optional[str]) -> Optional[str]:
+    """
+    校验 cfsolve 服务地址，禁止把凭据塞进 query 或 fragment 带进设置快照。
+
+    :param value: 类型归一化后的配置值；留空时为 None
+    :return: 包含 query 或 fragment 时返回错误说明，合法时返回 None
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    parsed = urlparse(value.strip())
+    if parsed.query or parsed.fragment:
+        return "cfsolve 服务地址不能包含 query 或 fragment，请把令牌填到 CFSOLVE_TOKEN"
+    return None
+
+
 def _validate_site_user_agent(value: Any) -> Optional[str]:
     """
     校验通用站点默认 User-Agent 能否作为合法 HTTP 请求头发送。
@@ -585,7 +600,7 @@ class ConfigModel(BaseModel):
     OCR_HOST: str = Field(default="https://movie-pilot.org", description='OCR服务器地址，用于识别站点验证码')
     BROWSER_EMULATION: str = Field(
         default="cloakbrowser",
-        description='仿真类型：cloakbrowser 或 flaresolverr，其他值按 cloakbrowser 处理',
+        description='仿真类型：cloakbrowser / flaresolverr / cfsolve，其他值按 cloakbrowser 处理',
     )
     CLOAKBROWSER_HUMANIZE: bool = Field(default=True, description='CloakBrowser 是否启用拟人化输入')
     CLOAKBROWSER_HUMAN_PRESET: str = Field(default="default", description='CloakBrowser 拟人化输入预设：default 或 careful')
@@ -602,6 +617,28 @@ class ConfigModel(BaseModel):
         default=5, ge=1, description="CloakBrowser 关闭宽限秒数，超时强制回收本次进程树，默认 5 秒",
     )
     FLARESOLVERR_URL: Optional[str] = Field(default=None, description='FlareSolverr 服务地址，例如 http://127.0.0.1:8191')
+    CFSOLVE_URL: Annotated[
+        Optional[str],
+        SettingPolicy(validate=_validate_cfsolve_url),
+    ] = Field(
+        default=None,
+        description='cfsolve 服务地址；留空视为未配置 cfsolve。地址不得包含 query 或 fragment，令牌请填到 CFSOLVE_TOKEN。'
+                    '直连时解盾出口是 cfsolve 服务主机的出口，服务必须与 MoviePilot 同出口（同主机/同网络命名空间/同 NAT）',
+    )
+    CFSOLVE_TOKEN: Optional[str] = Field(
+        default=None,
+        description='cfsolve 服务的 Bearer token；服务端未设置 CFSOLVE_SERVER_TOKEN 时留空',
+    )
+    CFSOLVE_PROFILE: Optional[str] = Field(
+        default=None,
+        description='cfsolve 的解盾身份（profile 名，取值见服务 GET / 的 profiles）；留空视为未配置 cfsolve。'
+                    'cfsolve 模式下站点配置的 User-Agent 在那次读取里不生效，换身份请改这里',
+    )
+    CFSOLVE_MAX_TIMEOUT: int = Field(
+        default=0,
+        ge=0,
+        description='单次解盾上限（秒）；留空或 0 时取站点超时，映射为毫秒后按服务端 35～180 秒钳制',
+    )
     SITE_USER_AGENT: Annotated[
         Optional[str],
         SettingPolicy(validate=_validate_site_user_agent),
