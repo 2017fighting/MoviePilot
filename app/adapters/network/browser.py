@@ -19,6 +19,7 @@ from functools import partial, wraps
 from typing import Any, Callable, Optional, Protocol, cast
 from urllib.parse import urlparse
 
+from app.adapters.network import cfsolve
 from app.adapters.network.http import RequestUtils, cookie_parse
 from app.adapters.system.host import OwnedProcessTree
 from app.runtime.browser import (
@@ -2443,6 +2444,9 @@ class _BrowserEmulationRequest:
     :ivar ua: 调用方指定的浏览器标识；未指定时为 None
     :ivar proxies: 浏览器代理配置；None 表示调用方未指定，后端沿用现有出口策略
     :ivar timeout: 页面加载、解盾与导航的超时上限，单位为秒，已回退到默认值
+    :ivar use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+        None 表示调用方未指定
+    :ivar controlled_login: 本次调用是否为受控登录；登录回调会在浏览器内提交表单
     """
 
     url: str
@@ -2450,6 +2454,8 @@ class _BrowserEmulationRequest:
     ua: Optional[str] = None
     proxies: Optional[dict[str, Any]] = None
     timeout: int = 60
+    use_proxy: Optional[bool] = None
+    controlled_login: bool = False
 
 
 @dataclass(frozen=True)
@@ -2458,18 +2464,21 @@ class _BrowserEmulationOutcome:
     仿真后端对一次调用的处理结果，决定调用方是否还要启动浏览器。
 
     后端可以直接交付页面，此时调用方只取页面源码；不交付时，Cookie 与浏览器标识是
-    启动浏览器要用的实际值，未解盾或未配置的后端原样带回入参。
+    启动浏览器要用的实际值，未解盾或未配置的后端原样带回入参。后端已判定本次调用失败时，
+    调用方直接返回空，既不再启动浏览器也不交付页面。
 
     :ivar served: 后端是否已自行完成本次调用，为真时调用方不再启动浏览器
     :ivar page_source: 后端交付的页面源码；None 表示后端没有带回页面
     :ivar cookies: 启动浏览器时发送的 Cookie 请求头文本
     :ivar user_agent: 启动浏览器时使用的浏览器标识
+    :ivar failed: 后端已判定本次调用失败，调用方返回空而不是回退浏览器
     """
 
     served: bool = False
     page_source: Optional[str] = None
     cookies: Optional[str] = None
     user_agent: Optional[str] = None
+    failed: bool = False
 
 
 def _flaresolverr_cookie_header(cookies: list[dict[str, Any]]) -> str:
@@ -2621,11 +2630,93 @@ def _flaresolverr_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulat
                                     user_agent=solution.get("userAgent") or request.ua)
 
 
+def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    由 cfsolve 解盾后用解盾身份与同一出口重取页面。
+
+    登录态页面一律由 MoviePilot 自己重取：`/clearance` 不收站点 cookie，交回的页面是
+    未登录视角。受控登录需要提交登录表单，回退浏览器等于再提交一次，因此本次仍沿用
+    浏览器仿真流程。
+
+    :param request: 本次调用的入参
+    :return: 重取成功时交付页面；需回退时原样带回入参；已判定失败时标记 ``failed``
+    """
+    pass_through = _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
+    if request.controlled_login:
+        logger.debug("cfsolve 尚未接入受控登录，本次沿用浏览器仿真流程")
+        return pass_through
+    if not cfsolve.is_configured():
+        logger.debug("未配置 CFSOLVE_URL 或 CFSOLVE_PROFILE，跳过 cfsolve 后端")
+        return pass_through
+    proxy = cfsolve.resolve_proxy(request.proxies, request.use_proxy)
+    identity = cfsolve.query_identity()
+    if not identity.ok:
+        if cfsolve.should_fallback_to_browser(identity):
+            logger.warning(f"cfsolve 身份查询失败，回退浏览器仿真（code={identity.code}）")
+            return pass_through
+        logger.error(f"cfsolve 配置错误，本次页面读取失败（code={identity.code}）")
+        return _BrowserEmulationOutcome(failed=True)
+    solved = cfsolve.solve_clearance(url=request.url, proxy=proxy, timeout=request.timeout)
+    cookie_header = request.cookies or ""
+    if solved.ok and solved.solution is not None:
+        if solved.user_agent != identity.user_agent:
+            logger.error(
+                f"cfsolve 交回的 UA 与查询到的解盾身份不一致，丢弃本次解盾"
+                f"（proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(failed=True)
+        cookie_header = cfsolve.merge_cookie_header(request.cookies, solved.solution.cookie_header)
+    elif cfsolve.is_not_challenged(solved):
+        if not _upstream_ok(solved.upstream_status):
+            logger.warning(
+                f"cfsolve 确认无盾但源站返回 {solved.upstream_status}，本次页面读取失败"
+                f"（code={solved.code}, proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(failed=True)
+    elif cfsolve.should_fallback_to_browser(solved):
+        logger.warning(
+            f"cfsolve 解盾失败，回退浏览器仿真（code={solved.code}, proxy={solved.proxy_host}, "
+            f"request_id={solved.request_id}）"
+        )
+        return pass_through
+    else:
+        logger.error(
+            f"cfsolve 解盾失败，不重试也不回退（code={solved.code}, retry_with={solved.retry_with}, "
+            f"proxy={solved.proxy_host}, request_id={solved.request_id}）"
+        )
+        return _BrowserEmulationOutcome(failed=True)
+    user_agent = solved.user_agent or identity.user_agent
+    source = cfsolve.refetch_page(
+        request.url,
+        cookie_header=cookie_header,
+        user_agent=user_agent,
+        proxy=proxy,
+        timeout=request.timeout,
+        request_id=solved.request_id,
+    )
+    if source is None:
+        return _BrowserEmulationOutcome(failed=True)
+    return _BrowserEmulationOutcome(
+        served=True, page_source=source, cookies=cookie_header, user_agent=user_agent,
+    )
+
+
+def _upstream_ok(status: Optional[int]) -> bool:
+    """
+    判断源站状态码是否属于 2xx。
+
+    :param status: 源站状态码；未知时为 None
+    :return: 状态码落在 200～299 时返回 True
+    """
+    return status is not None and 200 <= status < 300
+
+
 # 浏览器仿真后端的处理函数表；新增后端只需在此登记一项。
 # 未设置或未知取值按 cloakbrowser 处理，禁止让取值拼写差异落到异常上。
 _EMULATIONS: dict[str, Callable[[_BrowserEmulationRequest], _BrowserEmulationOutcome]] = {
     "cloakbrowser": _cloakbrowser_emulation,
     "flaresolverr": _flaresolverr_emulation,
+    "cfsolve": _cfsolve_emulation,
 }
 
 
@@ -2711,6 +2802,8 @@ class PlaywrightHelper:
                     ua=ua,
                     proxies=proxies,
                     timeout=timeout,
+                    use_proxy=use_proxy,
+                    controlled_login=True,
                 ))
 
                 context = self.__launch_cloakbrowser_context(headless=bool(headless),
@@ -2784,11 +2877,14 @@ class PlaywrightHelper:
                 ua=ua,
                 proxies=proxies,
                 timeout=timeout,
+                use_proxy=use_proxy,
             ))
         except Exception as e:
-            logger.error(f"FlareSolverr 获取源码失败: {str(e)}")
+            logger.error(f"仿真后端获取源码失败: {str(e)}")
         if outcome.served:
             return outcome.page_source
+        if outcome.failed:
+            return None
         try:
             context = None
             page = None
