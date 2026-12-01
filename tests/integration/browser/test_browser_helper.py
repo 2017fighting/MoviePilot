@@ -10,6 +10,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -140,6 +141,199 @@ def test_browser_action_runs_callback_when_network_never_becomes_idle():
     assert page.wait_for_load_state.call_args == call("networkidle", timeout=15000)
     assert page.closed
     assert context.closed
+
+
+@pytest.fixture
+def flaresolverr_emulation(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """
+    把运行配置固定到 FlareSolverr 后端，收尾由 monkeypatch 撤销。
+
+    :param monkeypatch: pytest 提供的可撤销替换工具
+    :return: 可在用例内继续覆盖的配置映射，未列出的名称按默认值读取
+    """
+    settings: dict[str, Any] = {
+        "BROWSER_EMULATION": "flaresolverr",
+        "FLARESOLVERR_URL": "http://flaresolverr.local:8191",
+    }
+
+    def read_setting(key: str, default: Any = None) -> Any:
+        """
+        按名称返回本用例固定的运行配置。
+
+        :param key: 配置项名称
+        :param default: 该名称未设固定值时返回的默认值
+        :return: 固定值或默认值
+        """
+        return settings.get(key, default)
+
+    monkeypatch.setattr(
+        "app.adapters.network.browser.get_runtime_setting", read_setting
+    )
+    return settings
+
+
+def _flaresolverr_http(payload: dict[str, Any]) -> MagicMock:
+    """
+    在统一请求工具这一层替身化 FlareSolverr 的 JSON POST。
+
+    :param payload: 服务端返回的响应体
+    :return: 可替换 `RequestUtils` 的替身，其 post_json 返回该响应体
+    """
+    request_utils = MagicMock()
+    request_utils.return_value.post_json.return_value = payload
+    return request_utils
+
+
+def test_flaresolverr_page_source_returns_solved_page_without_launching_browser(
+    flaresolverr_emulation: dict[str, Any],
+) -> None:
+    """
+    FlareSolverr 解盾成功时直接交付服务端页面，不再启动浏览器。
+    """
+    request_utils = _flaresolverr_http(
+        {"status": "ok", "solution": {"response": "<html>solved</html>", "userAgent": "FS-UA"}}
+    )
+
+    with patch(
+        "app.adapters.network.browser.RequestUtils", request_utils
+    ), patch.object(
+        PlaywrightHelper,
+        "_PlaywrightHelper__launch_cloakbrowser_context",
+    ) as launch_context:
+        source = PlaywrightHelper().get_page_source(
+            url="https://example.com",
+            cookies="uid=1",
+            ua="UA",
+            timeout=3,
+        )
+
+    assert source == "<html>solved</html>"
+    launch_context.assert_not_called()
+    request_payload = request_utils.return_value.post_json.call_args.kwargs["json"]
+    assert request_payload["cmd"] == "request.get"
+    assert request_payload["url"] == "https://example.com"
+    assert request_payload["maxTimeout"] == 3000
+
+
+def test_flaresolverr_page_source_falls_back_to_browser_when_solve_fails(
+    flaresolverr_emulation: dict[str, Any],
+) -> None:
+    """
+    解盾失败时回退浏览器读取，并沿用入参 Cookie 与浏览器标识。
+    """
+    request_utils = _flaresolverr_http(
+        {"status": "error", "message": "hcaptcha not supported"}
+    )
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    with patch(
+        "app.adapters.network.browser.RequestUtils", request_utils
+    ), patch.object(
+        PlaywrightHelper,
+        "_PlaywrightHelper__launch_cloakbrowser_context",
+        return_value=context,
+    ) as launch_context:
+        source = PlaywrightHelper().get_page_source(
+            url="https://example.com",
+            cookies="uid=1",
+            ua="UA",
+            timeout=3,
+        )
+
+    assert source == "<html>ok</html>"
+    launch_context.assert_called_once_with(
+        headless=False,
+        user_agent="UA",
+        proxies=None,
+    )
+    assert page.headers == {"cookie": "uid=1"}
+    assert page.loaded_url == "https://example.com"
+    assert page.closed
+    assert context.closed
+
+
+def test_flaresolverr_action_uses_solved_cookies_and_user_agent(
+    flaresolverr_emulation: dict[str, Any],
+) -> None:
+    """
+    受控登录沿用解盾得到的 Cookie 与浏览器标识，替代入参值。
+    """
+    request_utils = _flaresolverr_http(
+        {
+            "status": "ok",
+            "solution": {
+                "response": "<html>solved</html>",
+                "cookies": [
+                    {"name": "cf_clearance", "value": "solved"},
+                    {"name": "uid", "value": "1"},
+                ],
+                "userAgent": "FS-UA",
+            },
+        }
+    )
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    with patch(
+        "app.adapters.network.browser.RequestUtils", request_utils
+    ), patch.object(
+        PlaywrightHelper,
+        "_PlaywrightHelper__launch_cloakbrowser_context",
+        return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://example.com",
+            callback=lambda current_page: current_page.loaded_url,
+            cookies="uid=stale",
+            ua="UA",
+            timeout=3,
+        )
+
+    assert result == "https://example.com"
+    launch_context.assert_called_once_with(
+        headless=False,
+        user_agent="FS-UA",
+        proxies=None,
+    )
+    assert page.headers == {"cookie": "cf_clearance=solved; uid=1"}
+    assert page.loaded_url == "https://example.com"
+    assert page.closed
+    assert context.closed
+
+
+def test_flaresolverr_action_keeps_inputs_when_solve_fails(
+    flaresolverr_emulation: dict[str, Any],
+) -> None:
+    """
+    解盾失败时受控登录沿用入参 Cookie 与浏览器标识，照常打开页面。
+    """
+    request_utils = _flaresolverr_http({"status": "error", "message": "timeout"})
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    with patch(
+        "app.adapters.network.browser.RequestUtils", request_utils
+    ), patch.object(
+        PlaywrightHelper,
+        "_PlaywrightHelper__launch_cloakbrowser_context",
+        return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://example.com",
+            callback=lambda current_page: current_page.loaded_url,
+            cookies="uid=1",
+            ua="UA",
+            timeout=3,
+        )
+
+    assert result == "https://example.com"
+    launch_context.assert_called_once_with(
+        headless=False,
+        user_agent="UA",
+        proxies=None,
+    )
+    assert page.headers == {"cookie": "uid=1"}
 
 
 def test_sync_browser_facade_activates_display_only_for_headed_mode(monkeypatch):
