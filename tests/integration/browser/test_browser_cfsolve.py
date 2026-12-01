@@ -11,6 +11,7 @@ import pytest
 
 from app.adapters.network.browser import PlaywrightHelper
 from app.adapters.network.cfsolve import resolve_proxy
+from app.application.security.cookie import CookieHelper
 from tests.support.browser.contexts import _FakeContext, _FakePage
 
 
@@ -821,17 +822,85 @@ def test_cfsolve_page_source_stops_when_refetch_hits_challenge(
     )
 
 
-def test_cfsolve_action_keeps_browser_flow(cfsolve_backend: _Settings) -> None:
+def test_cfsolve_action_opens_login_with_service_cookies_and_solved_identity(
+    cfsolve_backend: _Settings,
+) -> None:
     """
-    受控登录仍走浏览器仿真，不向 cfsolve 发解盾请求。
+    受控登录先由 cfsolve 解盾，浏览器上下文只带服务返回的 Cookie 与解盾身份，由回调提交登录表单。
+
+    站点此时只有用户名密码，入参 Cookie 不得混进登录页；回调产出的 Cookie 与 UA 可被后续请求使用。
     """
+    http = _CfSolveHttp(index=_INDEX_BODY, clearance=_clearance_body())
+    page = _FakePage()
+    # 登录成功后站点下发的会话 Cookie，由回调从上下文读出。
+    session_cookies = [{"name": "uid", "value": "9"}, {"name": "pass", "value": "abc"}]
+    context = _FakeContext([page], cookies=session_cookies)
+    page.context = context
+    launch_user_agent = [_SOLVED_USER_AGENT]
+    page.evaluate = lambda expression, *args, **kwargs: (
+        launch_user_agent[0] if "navigator.userAgent" in expression else {"ok": True}
+    )
+
+    def login(current_page: _FakePage) -> tuple[str, str]:
+        """
+        模拟登录回调：提交表单后从上下文读取 Cookie 与页面 UA，与真实回调读取方式一致。
+        """
+        current_page.fill('input[name="username"]', "moviepilot")
+        current_page.click('input[type="submit"]')
+        return (
+            CookieHelper.parse_cookies(current_page.context.cookies()),
+            CookieHelper._page_user_agent(current_page),
+        )
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=login,
+            cookies="uid=1; cf_clearance=stale",
+            ua="site-ua",
+            timeout=10,
+            use_proxy=False,
+        )
+
+    # 回调产出的 Cookie 是在解盾身份上下文里取得的，返回的 UA 就是解盾身份 UA。
+    assert result == ("uid=9; pass=abc; ", _SOLVED_USER_AGENT)
+    launch_context.assert_called_once_with(
+        headless=False, user_agent=_SOLVED_USER_AGENT, proxies=None,
+    )
+    # 登录前没有站点 cookie 可合并：请求头只含服务返回的 clearance，不带入参里的站点 Cookie。
+    assert page.headers == {"cookie": "cf_clearance=fresh; __cf_bm=bm-1"}
+    assert page.loaded_url == "https://site.example.com/login.php"
+    assert page.fills == [('input[name="username"]', "moviepilot")]
+    _, clearance_url, payload = http.posts[0]
+    assert clearance_url == f"{_CFSOLVE_ENDPOINT}/clearance"
+    assert payload["url"] == "https://site.example.com/login.php"
+    assert payload["proxy"] == "direct"
+    assert payload["profile"] == "chrome-158-windows"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"CFSOLVE_URL": None},
+        {"CFSOLVE_PROFILE": None},
+    ],
+)
+def test_cfsolve_action_keeps_browser_when_unconfigured(
+    cfsolve_backend: _Settings, overrides: dict[str, Any],
+) -> None:
+    """
+    未配置服务地址或 profile 时受控登录沿用浏览器，沿用入参 Cookie 与浏览器标识，不向服务发请求。
+    """
+    cfsolve_backend.values.update(overrides)
     http = _CfSolveHttp(index=_INDEX_BODY, clearance=_clearance_body())
     page = _FakePage()
     context = _FakeContext([page])
 
     with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
         PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
-    ):
+    ) as launch_context:
         result = PlaywrightHelper().action(
             url="https://site.example.com/login.php",
             callback=lambda current_page: current_page.loaded_url,
@@ -841,9 +910,181 @@ def test_cfsolve_action_keeps_browser_flow(cfsolve_backend: _Settings) -> None:
         )
 
     assert result == "https://site.example.com/login.php"
-    assert not http.posts
-    assert not http.index_gets
+    launch_context.assert_called_once_with(headless=False, user_agent="site-ua", proxies=None)
     assert page.headers == {"cookie": "uid=1"}
+    assert not http.index_gets
+    assert not http.posts
+
+
+def test_cfsolve_action_falls_back_to_browser_for_retryable_failure(
+    cfsolve_backend: _Settings, cfsolve_logs: _LogSpy,
+) -> None:
+    """
+    可重试的解盾失败回退浏览器登录，沿用入参 Cookie 与浏览器标识，告警带 code 与请求标识。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body("queue_full", retryable=True, request_id="rid-queue"),
+    )
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=lambda current_page: current_page.loaded_url,
+            cookies="uid=1",
+            ua="site-ua",
+            timeout=10,
+        )
+
+    assert result == "https://site.example.com/login.php"
+    launch_context.assert_called_once_with(headless=False, user_agent="site-ua", proxies=None)
+    assert page.headers == {"cookie": "uid=1"}
+    assert any("queue_full" in message and "rid-queue" in message
+               for message in cfsolve_logs.messages("warning"))
+
+
+def test_cfsolve_action_does_not_fall_back_after_unknown_submit(
+    cfsolve_backend: _Settings, cfsolve_logs: _LogSpy,
+) -> None:
+    """
+    「已提交但结果未知」是终局失败：不启动浏览器、不执行登录回调，避免把登录表单再提交一次。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body("clearance_submit_unknown", request_id="rid-unknown"),
+    )
+    callback_calls: list[str] = []
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    def login(_page: _FakePage) -> str:
+        """
+        记录回调被调用；本用例断言它从未发生。
+        """
+        callback_calls.append("submitted")
+        return "submitted"
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=login,
+            timeout=10,
+        )
+
+    assert result is None
+    launch_context.assert_not_called()
+    assert callback_calls == []
+    errors = cfsolve_logs.messages("error")
+    assert any("clearance_submit_unknown" in message and "rid-unknown" in message
+               for message in errors)
+    assert not cfsolve_logs.messages("warning")
+
+
+def test_cfsolve_action_does_not_fall_back_on_configuration_error(
+    cfsolve_backend: _Settings, cfsolve_logs: _LogSpy,
+) -> None:
+    """
+    配置类错误是终局失败：不启动浏览器、不执行登录回调，错误日志带 code 与请求标识。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body("unauthorized", request_id="rid-auth"),
+    )
+    callback_calls: list[str] = []
+    context = _FakeContext([_FakePage()])
+
+    def login(_page: _FakePage) -> str:
+        """
+        记录回调被调用；本用例断言它从未发生。
+        """
+        callback_calls.append("submitted")
+        return "submitted"
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=login,
+            timeout=10,
+        )
+
+    assert result is None
+    launch_context.assert_not_called()
+    assert callback_calls == []
+    assert any("unauthorized" in message and "rid-auth" in message
+               for message in cfsolve_logs.messages("error"))
+
+
+def test_cfsolve_action_does_not_fall_back_on_ua_mismatch(
+    cfsolve_backend: _Settings, cfsolve_logs: _LogSpy,
+) -> None:
+    """
+    解盾交回的 UA 与解盾身份不逐字相等时丢弃本次解盾，不启动浏览器也不执行回调。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_clearance_body(user_agent="other-ua"),
+        request_id="rid-mismatch",
+    )
+    callback_calls: list[str] = []
+    context = _FakeContext([_FakePage()])
+
+    def login(_page: _FakePage) -> str:
+        """
+        记录回调被调用；本用例断言它从未发生。
+        """
+        callback_calls.append("submitted")
+        return "submitted"
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=login,
+            timeout=10,
+        )
+
+    assert result is None
+    launch_context.assert_not_called()
+    assert callback_calls == []
+    assert any("UA" in message and "rid-mismatch" in message
+               for message in cfsolve_logs.messages("error"))
+
+
+def test_cfsolve_action_opens_login_page_with_identity_when_not_challenged(
+    cfsolve_backend: _Settings,
+) -> None:
+    """
+    服务确认登录页无盾时仍由浏览器登录，但浏览器标识必须是解盾身份。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body("not_a_challenge_page", upstream_status=200, request_id="rid-open"),
+    )
+    page = _FakePage()
+    context = _FakeContext([page])
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context", return_value=context,
+    ) as launch_context:
+        result = PlaywrightHelper().action(
+            url="https://site.example.com/login.php",
+            callback=lambda current_page: current_page.loaded_url,
+            ua="site-ua",
+            timeout=10,
+        )
+
+    assert result == "https://site.example.com/login.php"
+    launch_context.assert_called_once_with(headless=False, user_agent=_SOLVED_USER_AGENT, proxies=None)
+    assert page.headers is None
 
 
 def test_cfsolve_page_source_falls_back_when_response_is_not_json(

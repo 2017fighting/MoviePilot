@@ -2473,7 +2473,8 @@ class _BrowserEmulationOutcome:
     :ivar page_source: 后端交付的页面源码；None 表示后端没有带回页面
     :ivar cookies: 启动浏览器时发送的 Cookie 请求头文本
     :ivar user_agent: 启动浏览器时使用的浏览器标识
-    :ivar failed: 后端已判定本次调用失败，调用方返回空而不是回退浏览器
+    :ivar failed: 后端已判定本次调用失败，调用方返回空而不是回退浏览器；受控登录下
+        还意味着不启动浏览器、不执行登录回调
     """
 
     served: bool = False
@@ -2632,34 +2633,92 @@ def _flaresolverr_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulat
                                     user_agent=solution.get("userAgent") or request.ua)
 
 
+def _cfsolve_unconfigured(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    沿用浏览器流程：入参的 Cookie 与浏览器标识原样带回，供未配置与回退两种情形共用。
+
+    :param request: 本次调用的入参
+    :return: 原样带回入参的结果
+    """
+    return _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
+
+
+def _route_cfsolve_failure(result: cfsolve.CfSolveResult, request: _BrowserEmulationRequest,
+                           stage: str) -> _BrowserEmulationOutcome:
+    """
+    按 cfsolve 的错误码与可重试性分流一次失败，页面读取与受控登录共用这一处。
+
+    分流不按 HTTP 状态类：`clearance_submit_unknown` 已把表单提交出去，回退或重试都等于
+    再提交一次；可重试码、服务不可达、非 JSON 与超时是后端故障，交给浏览器；配置类与
+    能力边界类重发也不会有别的结果，直接失败。失败日志都带 code 与 request_id。
+
+    :param result: cfsolve 调用结果，必须是失败结果
+    :param request: 本次调用的入参，回退时原样带回
+    :param stage: 写进日志的阶段名，区分身份查询、页面解盾与登录页解盾
+    :return: 应回退浏览器时原样带回入参，否则标记 ``failed``
+    """
+    if cfsolve.should_fallback_to_browser(result):
+        logger.warning(
+            f"cfsolve {stage}失败，回退浏览器仿真（code={result.code}, proxy={result.proxy_host}, "
+            f"request_id={result.request_id}）"
+        )
+        return _cfsolve_unconfigured(request)
+    logger.error(
+        f"cfsolve {stage}失败，不重试也不回退（code={result.code}, retry_with={result.retry_with}, "
+        f"proxy={result.proxy_host}, request_id={result.request_id}）"
+    )
+    return _BrowserEmulationOutcome(failed=True)
+
+
+def _cfsolve_controlled_login(request: _BrowserEmulationRequest,
+                              proxy: str, identity: cfsolve.CfSolveResult) -> _BrowserEmulationOutcome:
+    """
+    受控登录的 cfsolve 分支：解登录页的盾，把服务 Cookie 与解盾身份交给浏览器登录回调。
+
+    登录前站点 Cookie 尚不存在，因此不合并入参 Cookie；解盾交回的 UA 必须与查询到的身份
+    逐字相等，不等就丢弃本次解盾，不回退——浏览器用自己的身份登录只会得到一份与 clearance
+    不配套的 Cookie。服务确认登录页无盾时仍由浏览器按解盾身份打开。
+
+    :param request: 本次调用的入参
+    :param proxy: 已解析的解盾出口
+    :param identity: 已查询成功的身份查询结果，其 ``user_agent`` 即解盾身份
+    :return: 交给浏览器登录时带服务 Cookie 与解盾身份；失败按 ``_route_cfsolve_failure`` 分流
+    """
+    solved = cfsolve.solve_clearance(url=request.url, proxy=proxy, timeout=request.timeout)
+    if not solved.ok:
+        if cfsolve.is_not_challenged(solved):
+            return _BrowserEmulationOutcome(user_agent=identity.user_agent)
+        return _route_cfsolve_failure(solved, request, "解登录页盾")
+    if solved.solution is None or solved.user_agent != identity.user_agent:
+        logger.error(
+            f"cfsolve 交回的 UA 与查询到的解盾身份不一致，丢弃本次解盾，不回退"
+            f"（proxy={solved.proxy_host}, request_id={solved.request_id}）"
+        )
+        return _BrowserEmulationOutcome(failed=True)
+    return _BrowserEmulationOutcome(cookies=solved.solution.cookie_header, user_agent=identity.user_agent)
+
+
 def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
     """
-    由 cfsolve 解盾后用解盾身份与同一出口重取页面。
+    由 cfsolve 解盾：页面读取用解盾身份与同一出口重取，受控登录把身份交给浏览器登录回调。
 
     需要登录态的页面一律由 MoviePilot 自己重取：`/clearance` 不收站点 cookie，交回的页面是
     未登录视角。公开页当前无盾时例外：无盾分支根本没解出 clearance，重取是整条流程里唯一
     没有 clearance 的请求，它自己会被再次挑战；此时服务已为确认而抓下的页面直接交付，不发
-    第二次请求。受控登录需要提交登录表单，回退浏览器等于再提交一次，因此本次仍沿用浏览器
-    仿真流程。
+    第二次请求。未配置后端时沿用浏览器流程，与受控登录同一条规则。
 
     :param request: 本次调用的入参
     :return: 直接交付或重取成功时交付页面；需回退时原样带回入参；已判定失败时标记 ``failed``
     """
-    pass_through = _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
-    if request.controlled_login:
-        logger.debug("cfsolve 尚未接入受控登录，本次沿用浏览器仿真流程")
-        return pass_through
     if not cfsolve.is_configured():
         logger.debug("未配置 CFSOLVE_URL 或 CFSOLVE_PROFILE，跳过 cfsolve 后端")
-        return pass_through
+        return _cfsolve_unconfigured(request)
     proxy = cfsolve.resolve_proxy(request.proxies, request.use_proxy)
     identity = cfsolve.query_identity()
     if not identity.ok:
-        if cfsolve.should_fallback_to_browser(identity):
-            logger.warning(f"cfsolve 身份查询失败，回退浏览器仿真（code={identity.code}）")
-            return pass_through
-        logger.error(f"cfsolve 配置错误，本次页面读取失败（code={identity.code}）")
-        return _BrowserEmulationOutcome(failed=True)
+        return _route_cfsolve_failure(identity, request, "身份查询")
+    if request.controlled_login:
+        return _cfsolve_controlled_login(request, proxy, identity)
     solved = cfsolve.solve_clearance(url=request.url, proxy=proxy, timeout=request.timeout)
     cookie_header = request.cookies or ""
     if solved.ok and solved.solution is not None:
@@ -2686,18 +2745,8 @@ def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOu
             return _BrowserEmulationOutcome(
                 served=True, page_source=solved.page.html, user_agent=identity.user_agent,
             )
-    elif cfsolve.should_fallback_to_browser(solved):
-        logger.warning(
-            f"cfsolve 解盾失败，回退浏览器仿真（code={solved.code}, proxy={solved.proxy_host}, "
-            f"request_id={solved.request_id}）"
-        )
-        return pass_through
     else:
-        logger.error(
-            f"cfsolve 解盾失败，不重试也不回退（code={solved.code}, retry_with={solved.retry_with}, "
-            f"proxy={solved.proxy_host}, request_id={solved.request_id}）"
-        )
-        return _BrowserEmulationOutcome(failed=True)
+        return _route_cfsolve_failure(solved, request, "解盾")
     user_agent = solved.user_agent or identity.user_agent
     source = cfsolve.refetch_page(
         request.url,
@@ -2722,6 +2771,7 @@ def _upstream_ok(status: Optional[int]) -> bool:
     :return: 状态码落在 200～299 时返回 True
     """
     return status is not None and 200 <= status < 300
+
 
 
 # 浏览器仿真后端的处理函数表；新增后端只需在此登记一项。
@@ -2801,7 +2851,8 @@ class PlaywrightHelper:
         :param timeout: 导航超时，单位为秒；None 或 0 回退到 60 秒
         :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
             None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
-        :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None
+        :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None，仿真后端
+            判定本次登录终局失败时同样返回 None
         """
         timeout = timeout or 60
         result = None
@@ -2818,6 +2869,10 @@ class PlaywrightHelper:
                     use_proxy=use_proxy,
                     controlled_login=True,
                 ))
+                # 后端已判定本次登录失败时不启动浏览器：回调会提交登录表单，不能再给它一次机会。
+                # 失败原因已由后端带 code 与 request_id 记录，这里不再叠加一条网页操作失败的日志。
+                if outcome.failed:
+                    return None
 
                 context = self.__launch_cloakbrowser_context(headless=bool(headless),
                                                              user_agent=outcome.user_agent,
