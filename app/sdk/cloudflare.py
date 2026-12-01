@@ -16,9 +16,9 @@ from typing import Any, Optional
 
 # 结果类型由适配器定义并在此再导出；适配器不能反向依赖 SDK，依赖方向只能是 sdk → adapters。
 from app.adapters.network.cfsolve import (
-    ClearanceSolution,
     CfSolveIdentity,
     CfSolveResult,
+    ClearanceSolution,
     TurnstileSolution,
 )
 
