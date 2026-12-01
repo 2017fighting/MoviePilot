@@ -278,7 +278,8 @@ def test_generation_respects_browser_configuration_and_timeout(rss_access):
     link, _message = RssHelper().get_rss_link("https://rss.example/", "FAKECOOKIE", "audit", timeout=27, render=True)
     assert link == "https://rss.example/rss?passkey=FAKE"
     assert browser.render.call_args.kwargs == dict(url="https://rss.example/getrss.php", cookie="FAKECOOKIE",
-                                                  ua="audit", proxies=None, timeout=27)
+                                                  ua="audit", proxies=None, timeout=27,
+                                                  require_login=True, use_proxy=False)
     rss_access.post.assert_not_called()
 
 

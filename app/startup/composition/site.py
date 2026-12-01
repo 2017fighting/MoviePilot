@@ -358,12 +358,14 @@ class _RssBrowserAdapter:
     """
 
     def render(self, *, url: str, cookie: str, ua: str,
-               proxies: Optional[dict[str, Any]], timeout: int) -> Optional[str]:
+               proxies: Optional[dict[str, Any]], timeout: int,
+               require_login: bool, use_proxy: Optional[bool] = None) -> Optional[str]:
         """
         渲染站点 RSS 配置页面并返回源码。
         """
         source: Optional[str] = PlaywrightHelper().get_page_source(
-            url=url, cookies=cookie, ua=ua, proxies=proxies, timeout=timeout
+            url=url, cookies=cookie, ua=ua, proxies=proxies, timeout=timeout,
+            require_login=require_login, use_proxy=use_proxy,
         )
         return source
 
@@ -386,14 +388,16 @@ class _CookieBrowserAdapter:
     """
 
     def action(self, *, url: str, callback: Callable[[Any], CookieResult],
-               proxies: Optional[dict[str, Any]], timeout: Optional[int]) -> CookieResult:
+               proxies: Optional[dict[str, Any]], timeout: Optional[int],
+               use_proxy: Optional[bool] = None, ua: Optional[str] = None) -> CookieResult:
         """
         在浏览器受控会话中执行 Application 登录回调。
         """
         return cast(
             CookieResult,
             PlaywrightHelper().action(
-                url=url, callback=callback, proxies=proxies, timeout=timeout
+                url=url, callback=callback, proxies=proxies, timeout=timeout,
+                use_proxy=use_proxy, ua=ua,
             ),
         )
 
@@ -553,6 +557,8 @@ class _SiteBrowserAdapter:
         ua: str,
         proxies: Optional[Mapping[str, Any]],
         timeout: int,
+        require_login: bool,
+        use_proxy: Optional[bool] = None,
     ) -> Optional[str]:
         """
         渲染页面；浏览器 helper 在返回前关闭页面与上下文。
@@ -563,6 +569,8 @@ class _SiteBrowserAdapter:
             ua=ua,
             proxies=dict(proxies) if proxies else None,
             timeout=timeout,
+            require_login=require_login,
+            use_proxy=use_proxy,
         )
         return source
 

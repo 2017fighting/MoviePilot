@@ -121,6 +121,8 @@ class SiteBrowserPort(Protocol):
         ua: str,
         proxies: Optional[Mapping[str, Any]],
         timeout: int,
+        require_login: bool,
+        use_proxy: Optional[bool] = None,
     ) -> Optional[str]:
         """
         在受控浏览器会话内渲染页面并返回源码。
@@ -130,6 +132,9 @@ class SiteBrowserPort(Protocol):
         :param ua: 浏览器请求使用的 User-Agent
         :param proxies: 协议到代理地址的映射，None 表示未指定代理
         :param timeout: 浏览器页面访问超时秒数
+        :param require_login: 本次读取是否需要登录态页面；不区分该声明的后端按普通页面读取处理
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定
         :return: 渲染后的页面源码，未取得页面时为 None
         """
         ...
@@ -830,6 +835,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 ua=ua,
                 proxies=proxy_server,
                 timeout=timeout,
+                require_login=not public,
+                use_proxy=bool(site_info.proxy),
             ) or ""
             if not page_source:
                 return False, "无法打开网站！"
@@ -955,7 +962,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
             password=password,
             two_step_code=two_step_code,
             proxies=self.runtime_config.proxy_server if site_info.proxy else None,
-            timeout=site_info.timeout or 60
+            timeout=site_info.timeout or 60,
+            use_proxy=bool(site_info.proxy),
         )
         if result:
             cookie, ua, msg = result

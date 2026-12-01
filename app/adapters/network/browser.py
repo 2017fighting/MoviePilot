@@ -2580,7 +2580,8 @@ class PlaywrightHelper:
                ua: Optional[str] = None,
                proxies: Optional[dict[str, Any]] = None,
                headless: Optional[bool] = False,
-               timeout: Optional[int] = 60) -> Any:
+               timeout: Optional[int] = 60,
+               use_proxy: Optional[bool] = None) -> Any:
         """
         访问页面并在受控浏览器会话内执行回调，结束后关闭页面与上下文。
 
@@ -2594,6 +2595,8 @@ class PlaywrightHelper:
         :param proxies: 浏览器代理配置；None 表示未指定
         :param headless: 是否使用无头模式，默认使用有界面模式
         :param timeout: 导航超时，单位为秒；None 或 0 回退到 60 秒
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
         :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None
         """
         timeout = timeout or 60
@@ -2653,7 +2656,9 @@ class PlaywrightHelper:
                         ua: Optional[str] = None,
                         proxies: Optional[dict[str, Any]] = None,
                         headless: Optional[bool] = False,
-                        timeout: Optional[int] = 60) -> Optional[str]:
+                        timeout: Optional[int] = 60,
+                        require_login: bool = True,
+                        use_proxy: Optional[bool] = None) -> Optional[str]:
         """
         获取网页源码，优先尝试配置的 FlareSolverr，再回退到浏览器读取。
 
@@ -2665,6 +2670,9 @@ class PlaywrightHelper:
         :param proxies: 浏览器代理配置；None 表示未指定
         :param headless: 是否使用无头模式，默认使用有界面模式
         :param timeout: 页面加载与挑战等待上限，单位为秒；None 或 0 回退到 60 秒
+        :param require_login: 调用方是否需要登录态页面；不区分该声明的后端按普通页面读取处理
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
         :return: 获取到的 HTML 文本；未取得源码时返回 None
         """
         timeout = timeout or 60
