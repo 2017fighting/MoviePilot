@@ -470,15 +470,91 @@ def test_cfsolve_page_source_passes_bearer_token() -> None:
     assert http.posts[0][0]["headers"]["Authorization"] == "Bearer bearer-token"
 
 
+@pytest.mark.parametrize("require_login", [False, None])
+def test_cfsolve_page_source_serves_public_page_without_refetch(
+    cfsolve_backend: _Settings, require_login: Optional[bool],
+) -> None:
+    """
+    公开站点当前无盾且服务带回页面时直接交付那一份，不发第二次请求。
+
+    这次重取是整条流程里唯一没有 clearance 的请求，它自己会被再次挑战；`require_login`
+    省略与显式为 False 的含义相同，都是调用方不需要登录态页面。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body(
+            "not_a_challenge_page",
+            upstream_status=200,
+            request_id="rid-open",
+            page={
+                "url": "https://site.example.com/",
+                "status": 200,
+                "html": "<html>open</html>",
+                "truncated": False,
+                "html_bytes": 18,
+            },
+        ),
+        page=_FakeHttpResponse(text="<html>refetched</html>"),
+    )
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
+    ) as launch_context:
+        source = PlaywrightHelper().get_page_source(
+            url="https://site.example.com/", cookies="uid=1", timeout=10, require_login=require_login,
+        )
+
+    assert source == "<html>open</html>"
+    launch_context.assert_not_called()
+    # 身份查询一次、解盾一次，之后没有第二次页面请求
+    assert len(http.index_gets) + len(http.posts) + len(http.page_gets) == 2
+    assert not http.page_gets
+
+
 def test_cfsolve_page_source_refetches_site_cookies_when_page_is_not_challenged(
     cfsolve_backend: _Settings,
 ) -> None:
     """
-    服务确认当前无盾时仍重取，只带站点 cookie 与解盾身份，不掺 clearance。
+    需要登录态时即使服务带回无盾页面也重取：带回的是未登录视角，不能当交付物。
+
+    重取带解盾身份与站点 cookie，不掺 clearance；断言请求头里的身份与 cookie 合并结果。
     """
     http = _CfSolveHttp(
         index=_INDEX_BODY,
-        clearance=_error_body("not_a_challenge_page", upstream_status=200, request_id="rid-page"),
+        clearance=_error_body(
+            "not_a_challenge_page",
+            upstream_status=200,
+            request_id="rid-open",
+            page={"url": "https://site.example.com/", "status": 200, "html": "<html>guest</html>"},
+        ),
+        page=_FakeHttpResponse(text="<html>private</html>"),
+    )
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
+    ) as launch_context:
+        source = PlaywrightHelper().get_page_source(
+            url="https://site.example.com/", cookies="uid=1; cf_clearance=stale", timeout=10,
+            require_login=True,
+        )
+
+    assert source == "<html>private</html>"
+    launch_context.assert_not_called()
+    request_kwargs, refetch_url = http.page_gets[0]
+    assert refetch_url == "https://site.example.com/"
+    assert request_kwargs["headers"]["User-Agent"] == _SOLVED_USER_AGENT
+    assert request_kwargs["headers"]["Cookie"] == "uid=1; cf_clearance=stale"
+
+
+def test_cfsolve_page_source_refetches_when_service_returns_no_page(
+    cfsolve_backend: _Settings,
+) -> None:
+    """
+    老版服务确认无盾但不带回页面时，退化为只带站点 cookie 与解盾身份的重取。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body("not_a_challenge_page", upstream_status=200, request_id="rid-open"),
         page=_FakeHttpResponse(text="<html>open</html>"),
     )
 
@@ -486,10 +562,7 @@ def test_cfsolve_page_source_refetches_site_cookies_when_page_is_not_challenged(
         PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
     ) as launch_context:
         source = PlaywrightHelper().get_page_source(
-            url="https://site.example.com/",
-            cookies="uid=1",
-            ua="site-ua",
-            timeout=10,
+            url="https://site.example.com/", cookies="uid=1", timeout=10, require_login=False,
         )
 
     assert source == "<html>open</html>"
@@ -505,11 +578,17 @@ def test_cfsolve_page_source_stops_when_upstream_rejects_without_challenge(
 ) -> None:
     """
     无盾但上游非 2xx 时返回空且不启动浏览器，告警带源站状态码与请求标识。
+
+    公开页快路径只认 2xx：源站拒绝了服务的出口，带回的页面不是交付物，也不重取、不回退。
     """
     http = _CfSolveHttp(
         index=_INDEX_BODY,
         clearance=_error_body(
-            "not_a_challenge_page", upstream_status=404, request_id="rid-404", proxy_host="direct",
+            "not_a_challenge_page",
+            upstream_status=404,
+            request_id="rid-404",
+            proxy_host="direct",
+            page={"url": "https://site.example.com/", "status": 404, "html": "<html>404</html>"},
         ),
         page=_FakeHttpResponse(text="<html>open</html>"),
     )
@@ -518,7 +597,7 @@ def test_cfsolve_page_source_stops_when_upstream_rejects_without_challenge(
         PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
     ) as launch_context:
         source = PlaywrightHelper().get_page_source(
-            url="https://site.example.com/", cookies="uid=1", timeout=10,
+            url="https://site.example.com/", cookies="uid=1", timeout=10, require_login=False,
         )
 
     assert source is None
@@ -553,6 +632,49 @@ def test_cfsolve_page_source_does_not_fall_back_after_unknown_submit(
     assert not http.page_gets
     errors = cfsolve_logs.messages("error")
     assert any("clearance_submit_unknown" in message and "rid-unknown" in message for message in errors)
+
+
+def test_cfsolve_page_source_serves_truncated_page_as_is(cfsolve_backend: _Settings) -> None:
+    """
+    服务带回的页面被截断时仍按原样交付：截断是服务端行为，宿主不二次裁剪。
+    """
+    html = "<html>" + "x" * 4096
+    http = _CfSolveHttp(
+        index=_INDEX_BODY,
+        clearance=_error_body(
+            "not_a_challenge_page",
+            upstream_status=200,
+            page={"url": "https://site.example.com/", "status": 200, "html": html,
+                  "truncated": True, "html_bytes": 31457280},
+        ),
+        page=_FakeHttpResponse(text="<html>refetched</html>"),
+    )
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
+    ):
+        source = PlaywrightHelper().get_page_source(
+            url="https://site.example.com/", timeout=10, require_login=False,
+        )
+
+    assert source == html
+    assert not http.page_gets
+
+
+def test_cfsolve_page_source_requests_the_service_page(cfsolve_backend: _Settings) -> None:
+    """
+    解盾请求始终带 `include_response: true`，公开页快路径依赖服务把页面带回来。
+    """
+    http = _CfSolveHttp(
+        index=_INDEX_BODY, clearance=_clearance_body(), page=_FakeHttpResponse(text="<html/>"),
+    )
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http), patch.object(
+        PlaywrightHelper, "_PlaywrightHelper__launch_cloakbrowser_context",
+    ):
+        PlaywrightHelper().get_page_source(url="https://site.example.com/", timeout=10)
+
+    assert http.posts[0][2]["include_response"] is True
 
 
 def test_cfsolve_page_source_falls_back_for_retryable_code(

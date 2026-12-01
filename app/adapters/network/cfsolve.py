@@ -18,6 +18,8 @@ _PROXY_DEFAULT_PORTS = {"http": 80, "https": 443, "socks5": 1080, "socks5h": 108
 # 请求库形状的代理配置键，按「先 https 后 http」取值。
 _REQUESTS_PROXY_KEYS = ("https", "http")
 _CLEARANCE_PATH = "/clearance"
+# 无盾分支带回的页面在错误明细里的键，契约 §9。
+_PAGE_DETAILS_KEY = "page"
 # 服务端 `max_timeout` 的钳制区间与排队预算，契约 §2.3 与 §14。
 _MIN_SOLVE_TIMEOUT_MS = 35000
 _MAX_SOLVE_TIMEOUT_MS = 180000
@@ -65,6 +67,24 @@ class ClearanceSolution:
 
 
 @dataclass(frozen=True, slots=True)
+class CfSolvePage:
+    """
+    cfsolve 服务在停下解盾时手里那份页面的快照，契约 §7.3 的 `Page`。
+
+    :param url: 服务最终停留的地址；无盾分支上就是解盾请求用的那个地址
+    :param status: 源站对那次响应的状态码，可能是 4xx/5xx
+    :param html: 那份响应的 HTML 正文
+    :param truncated: 服务是否已按 2 MiB 字符上限截断正文；截断是服务端行为，宿主不再二次裁剪，
+        截断的页面仍按原样交付
+    """
+
+    url: str
+    status: int
+    html: str
+    truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CfSolveResult:
     """
     一次 cfsolve 调用（身份查询或解盾）的结果，带出失败分流与核对所需的字段。
@@ -78,6 +98,8 @@ class CfSolveResult:
     :param proxy_host: 服务回显的脱敏出口，供核对出口是否一致
     :param solution: 解盾成功时的 clearance 凭证；失败或身份查询时为 None
     :param upstream_status: 无盾分支的源站状态码；其他情形为 None
+    :param page: 服务随 `not_a_challenge_page` 带回的无盾页面；未请求、老版服务未带回或其他情形时为 None。
+        宿主只对不需要登录态的页面读取直接交付它，不自己做任何裁剪
     """
 
     ok: bool
@@ -89,6 +111,7 @@ class CfSolveResult:
     proxy_host: str = ""
     solution: Optional[ClearanceSolution] = None
     upstream_status: Optional[int] = None
+    page: Optional[CfSolvePage] = None
 
 
 def should_fallback_to_browser(result: CfSolveResult) -> bool:
@@ -255,6 +278,28 @@ def _request_headers() -> dict[str, str]:
     return headers
 
 
+def _error_page(details: dict[str, Any]) -> Optional[CfSolvePage]:
+    """
+    从错误明细里取出服务带回的页面，缺字段或形状不对时视为没带回。
+
+    :param details: 错误响应的 `details` 对象
+    :return: 服务带回的页面快照；未带回时为 None
+    """
+    page = details.get(_PAGE_DETAILS_KEY)
+    if not isinstance(page, dict):
+        return None
+    html = page.get("html")
+    status = page.get("status")
+    if not isinstance(html, str) or not isinstance(status, int) or isinstance(status, bool):
+        return None
+    return CfSolvePage(
+        url=str(page.get("url") or ""),
+        status=status,
+        html=html,
+        truncated=bool(page.get("truncated")),
+    )
+
+
 def _max_timeout_ms(timeout_seconds: int) -> int:
     """
     把站点超时映射为服务端毫秒预算并按契约钳制。
@@ -324,10 +369,14 @@ def solve_clearance(url: str, proxy: str, timeout: int) -> CfSolveResult:
     """
     请求服务解一次 cookie 版盾，交回 clearance 凭证。
 
+    请求始终带 `include_response: true`（契约 §6/§10）：公开站点当前无盾时服务在
+    `not_a_challenge_page` 的明细里带回它已经抓下的那一份页面，宿主不必再发一次没有
+    clearance 保护的请求。
+
     :param url: 要解盾的页面地址，也是随后重取使用的地址
     :param proxy: 已解析的解盾出口，契约要求的代理串或 `direct`
     :param timeout: 站点超时，单位为秒，用于推导解盾预算
-    :return: 解盾结果；失败时带出服务错误码、request_id 与可重试性
+    :return: 解盾结果；失败时带出服务错误码、request_id 与可重试性，无盾时还带出服务带回的页面
     """
     endpoint = service_endpoint()
     profile = profile_name()
@@ -339,6 +388,7 @@ def solve_clearance(url: str, proxy: str, timeout: int) -> CfSolveResult:
         "proxy": proxy,
         "profile": profile,
         "max_timeout": max_timeout_ms,
+        "include_response": True,
     }
     proxy_host = _strip_credentials(proxy)
     response = RequestUtils(
@@ -380,6 +430,7 @@ def solve_clearance(url: str, proxy: str, timeout: int) -> CfSolveResult:
             request_id=str(details.get("request_id") or request_id),
             proxy_host=str(details.get("proxy_host") or ""),
             upstream_status=upstream_status if isinstance(upstream_status, int) else None,
+            page=_error_page(details),
         )
     cookie_header = str(data.get("cookie_header") or "")
     cf_clearance = str(data.get("cf_clearance") or "")

@@ -2447,6 +2447,7 @@ class _BrowserEmulationRequest:
     :ivar use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
         None 表示调用方未指定
     :ivar controlled_login: 本次调用是否为受控登录；登录回调会在浏览器内提交表单
+    :ivar require_login: 调用方是否需要登录态页面；受控登录不区分该声明，按需要登录态处理
     """
 
     url: str
@@ -2456,6 +2457,7 @@ class _BrowserEmulationRequest:
     timeout: int = 60
     use_proxy: Optional[bool] = None
     controlled_login: bool = False
+    require_login: bool = True
 
 
 @dataclass(frozen=True)
@@ -2634,12 +2636,14 @@ def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOu
     """
     由 cfsolve 解盾后用解盾身份与同一出口重取页面。
 
-    登录态页面一律由 MoviePilot 自己重取：`/clearance` 不收站点 cookie，交回的页面是
-    未登录视角。受控登录需要提交登录表单，回退浏览器等于再提交一次，因此本次仍沿用
-    浏览器仿真流程。
+    需要登录态的页面一律由 MoviePilot 自己重取：`/clearance` 不收站点 cookie，交回的页面是
+    未登录视角。公开页当前无盾时例外：无盾分支根本没解出 clearance，重取是整条流程里唯一
+    没有 clearance 的请求，它自己会被再次挑战；此时服务已为确认而抓下的页面直接交付，不发
+    第二次请求。受控登录需要提交登录表单，回退浏览器等于再提交一次，因此本次仍沿用浏览器
+    仿真流程。
 
     :param request: 本次调用的入参
-    :return: 重取成功时交付页面；需回退时原样带回入参；已判定失败时标记 ``failed``
+    :return: 直接交付或重取成功时交付页面；需回退时原样带回入参；已判定失败时标记 ``failed``
     """
     pass_through = _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
     if request.controlled_login:
@@ -2673,6 +2677,15 @@ def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOu
                 f"（code={solved.code}, proxy={solved.proxy_host}, request_id={solved.request_id}）"
             )
             return _BrowserEmulationOutcome(failed=True)
+        # 公开页直接交付服务带回的那一份；老版服务没带回页面时退化为重取。
+        if not request.require_login and solved.page is not None:
+            logger.debug(
+                f"cfsolve 确认无盾，直接交付服务带回的页面"
+                f"（status={solved.page.status}, proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(
+                served=True, page_source=solved.page.html, user_agent=identity.user_agent,
+            )
     elif cfsolve.should_fallback_to_browser(solved):
         logger.warning(
             f"cfsolve 解盾失败，回退浏览器仿真（code={solved.code}, proxy={solved.proxy_host}, "
@@ -2852,8 +2865,9 @@ class PlaywrightHelper:
         """
         获取网页源码，后端由 `BROWSER_EMULATION` 查表决定。
 
-        FlareSolverr 解盾成功时直接交付其页面，其余情况（含未配置与解盾失败）都回退到
-        浏览器读取。浏览器路径会等待挑战页标题消失或达到期限，读取结束后释放页面和上下文。
+        FlareSolverr 解盾成功时直接交付其页面；cfsolve 只在公开页当前无盾且服务带回页面时
+        直接交付（`require_login` 为假），其余情况（含未配置与解盾失败）都回退到浏览器读取
+        或由后端自己重取。浏览器路径会等待挑战页标题消失或达到期限，读取结束后释放页面和上下文。
 
         :param url: 要读取的页面地址
         :param cookies: 发送给页面的 Cookie 请求头文本
@@ -2861,7 +2875,8 @@ class PlaywrightHelper:
         :param proxies: 浏览器代理配置；None 表示未指定
         :param headless: 是否使用无头模式，默认使用有界面模式
         :param timeout: 页面加载与挑战等待上限，单位为秒；None 或 0 回退到 60 秒
-        :param require_login: 调用方是否需要登录态页面；不区分该声明的后端按普通页面读取处理
+        :param require_login: 调用方是否需要登录态页面；为假时 cfsolve 对当前无盾的公开页直接交付
+            服务带回的页面，不发第二次请求；不区分该声明的后端按普通页面读取处理
         :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
             None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
         :return: 获取到的 HTML 文本；未取得源码时返回 None
@@ -2878,6 +2893,7 @@ class PlaywrightHelper:
                 proxies=proxies,
                 timeout=timeout,
                 use_proxy=use_proxy,
+                require_login=require_login,
             ))
         except Exception as e:
             logger.error(f"仿真后端获取源码失败: {str(e)}")
