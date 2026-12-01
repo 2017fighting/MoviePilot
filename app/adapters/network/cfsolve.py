@@ -100,6 +100,7 @@ class CfSolveResult:
     :param upstream_status: 无盾分支的源站状态码；其他情形为 None
     :param page: 服务随 `not_a_challenge_page` 带回的无盾页面；未请求、老版服务未带回或其他情形时为 None。
         宿主只对不需要登录态的页面读取直接交付它，不自己做任何裁剪
+    :param turnstile: 解 token 版盾成功时的 turnstile token；其他情形为 None
     """
 
     ok: bool
@@ -112,6 +113,7 @@ class CfSolveResult:
     solution: Optional[ClearanceSolution] = None
     upstream_status: Optional[int] = None
     page: Optional[CfSolvePage] = None
+    turnstile: Optional["TurnstileSolution"] = None
 
 
 def should_fallback_to_browser(result: CfSolveResult) -> bool:
@@ -545,3 +547,177 @@ def refetch_page(url: str, *, cookie_header: str, user_agent: str, proxy: str,
         )
         return None
     return text
+
+
+# 解 turnstile 端点的路径，契约 §5。
+_TURNSTILE_PATH = "/turnstile"
+# 站点没有改名时 turnstile 组件生成 hidden input 所用的缺省字段名。
+_DEFAULT_TURNSTILE_RESPONSE_FIELD = "cf-turnstile-response"
+
+
+@dataclass(frozen=True, slots=True)
+class TurnstileSolution:
+    """
+    一次解 token 版盾交回的 turnstile token，只对随后的那一次表单提交有效。
+
+    :param token: turnstile token，原样交给站点，不 trim
+    :param response_field_name: 提交表单时放 token 的字段名；调用方未点名时为缺省名
+    """
+
+    token: str
+    response_field_name: str
+
+
+def _solve_service_failure(
+    response: Any, *, proxy: str, label: str,
+) -> tuple[Optional[CfSolveResult], dict[str, Any], str]:
+    """
+    把解盾响应统一映射成失败结果或成功响应体。
+
+    失败分流只看服务的 `code` 与 `retryable`，不看 HTTP 状态类：5xx 里既有该回退的服务
+    故障，也有绝不能重发的码。响应为空、正文不是 JSON、或带 `error` 对象时返回失败结果，
+    只有前两种在本函数记日志，服务给了 `code` 的失败由调用方按分流记日志；否则返回成功
+    响应体与响应头上的请求标识。
+
+    :param response: 统一请求工具交回的响应；None 表示服务不可达
+    :param proxy: 本次解盾请求用的出口，只用于日志里脱敏后的核对
+    :param label: 端点的中文名，用于失败日志
+    :return: 失败结果、成功响应体与请求标识三元组；失败时后两项为空字典与空串
+    """
+    proxy_host = _strip_credentials(proxy)
+    if response is None:
+        logger.warning(
+            f"cfsolve {label}请求失败：服务不可达（code={_UNREACHABLE_CODE}, proxy={proxy_host}）"
+        )
+        return CfSolveResult(ok=False, code=_UNREACHABLE_CODE, retryable=True), {}, ""
+    try:
+        # 成功响应体不带 request_id，请求标识只在响应头上，诊断日志必须靠它对齐服务端。
+        request_id = str((getattr(response, "headers", None) or {}).get("X-Request-Id") or "")
+        try:
+            data = response.json()
+        except Exception:
+            data = None
+    finally:
+        response.close()
+    if not isinstance(data, dict):
+        logger.warning(
+            f"cfsolve {label}响应不是约定的 JSON（code={_INVALID_RESPONSE_CODE}, "
+            f"proxy={proxy_host}, request_id={request_id}）"
+        )
+        return (
+            CfSolveResult(ok=False, code=_INVALID_RESPONSE_CODE, retryable=True, request_id=request_id),
+            {},
+            "",
+        )
+    error = data.get("error")
+    if isinstance(error, dict):
+        details = error.get("details")
+        details = details if isinstance(details, dict) else {}
+        upstream_status = details.get("upstream_status")
+        # 服务给了 code 时不在这里记日志：按 code / retryable 的分流与日志归调用方。
+        return (
+            CfSolveResult(
+                ok=False,
+                code=str(error.get("code") or ""),
+                retryable=bool(error.get("retryable")),
+                retry_with=str(details.get("retry_with") or ""),
+                request_id=str(details.get("request_id") or request_id),
+                proxy_host=str(details.get("proxy_host") or ""),
+                upstream_status=upstream_status if isinstance(upstream_status, int) else None,
+            ),
+            {},
+            "",
+        )
+    return None, data, request_id
+
+
+def solve_turnstile(
+    url: str,
+    *,
+    html: Optional[str] = None,
+    sitekey: Optional[str] = None,
+    action: Optional[str] = None,
+    cdata: Optional[str] = None,
+    response_field_name: Optional[str] = None,
+    proxy: str,
+    timeout: int = 60,
+) -> CfSolveResult:
+    """
+    请求服务解页面里的 turnstile widget，交回 turnstile token。
+
+    调用方自带页面响应原始正文时按 `html` 页面来源交给服务，不再让服务自己 GET 一次；
+    否则服务按 `navigate` 自己 GET `url`。`sitekey` / `action` / `cdata` 原样透传，服务只在
+    同时收到 `sitekey` 时才采用 `action` / `cdata`，否则沿用页面第一个容器的值。
+    `response_field_name` 不发给服务，只是随 token 一起带出，供调用方按站点改过的字段名提交。
+
+    超时映射与错误映射与 `solve_clearance` 相同：按 `code` 与 `retryable` 分流，不按状态类。
+
+    :param url: widget 所在页面的地址，必须与调用方实际请求的最终地址逐字一致
+    :param html: 调用方拿到的页面响应原始正文；None 表示让服务自己导航
+    :param sitekey: turnstile sitekey；None 表示沿用页面第一个容器上的值
+    :param action: turnstile action；None 表示沿用容器上的值
+    :param cdata: turnstile cdata；None 表示沿用容器上的值
+    :param response_field_name: 提交表单时放 token 的字段名；None 或空白时用缺省名
+    :param proxy: 已解析的解盾出口，契约要求的代理串或 `direct`
+    :param timeout: 单次解盾上限，单位为秒，用于推导解盾预算
+    :return: 解盾结果；成功时 `turnstile` 带出 token，失败时带出服务错误码、request_id 与可重试性
+    """
+    endpoint = service_endpoint()
+    profile = profile_name()
+    if not endpoint or not profile:
+        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=True)
+    max_timeout_ms = _max_timeout_ms(timeout)
+    payload: dict[str, Any] = {
+        "url": url,
+        "proxy": proxy,
+        "profile": profile,
+        "max_timeout": max_timeout_ms,
+    }
+    if html is None:
+        payload["page_source"] = "navigate"
+    else:
+        payload["page_source"] = "html"
+        payload["html"] = html
+    for field, value in (("sitekey", sitekey), ("action", action), ("cdata", cdata)):
+        if value:
+            payload[field] = value
+    response = RequestUtils(
+        headers=_request_headers(),
+        timeout=_http_timeout_seconds(max_timeout_ms),
+    ).post_res(url=f"{endpoint}{_TURNSTILE_PATH}", json=payload)
+    failure, data, request_id = _solve_service_failure(response, proxy=proxy, label="解 turnstile ")
+    if failure is not None:
+        return failure
+    token = str(data.get("token") or "")
+    user_agent = str(data.get("user_agent") or "")
+    if not token or not user_agent:
+        logger.warning(
+            f"cfsolve 解 turnstile 响应缺少 token 或解盾身份（code={_INVALID_RESPONSE_CODE}, "
+            f"proxy={_strip_credentials(proxy)}, request_id={request_id}）"
+        )
+        return CfSolveResult(ok=False, code=_INVALID_RESPONSE_CODE, retryable=True, request_id=request_id)
+    return CfSolveResult(
+        ok=True,
+        request_id=request_id,
+        user_agent=user_agent,
+        proxy_host=str(data.get("proxy_host") or ""),
+        turnstile=TurnstileSolution(
+            token=token,
+            response_field_name=(response_field_name or "").strip() or _DEFAULT_TURNSTILE_RESPONSE_FIELD,
+        ),
+    )
+
+
+def identity() -> Optional[CfSolveIdentity]:
+    """
+    查询配置的 profile 对应的解盾身份，折叠成插件只需要的那两个字段。
+
+    未配置、服务不可达或 profile 不在服务列表时返回 None，由调用方决定文案与回退；
+    需要错误码做分流时改用 `query_identity`。
+
+    :return: 解盾身份；未配置或查询失败时为 None
+    """
+    result = query_identity()
+    if not result.ok:
+        return None
+    return CfSolveIdentity(profile=profile_name() or "", user_agent=result.user_agent)
