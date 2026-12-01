@@ -110,3 +110,31 @@ def test_rust_accel_update_uses_field_policy(monkeypatch) -> None:
     assert success is False
     assert message == "free-threaded 运行时必须启用 Rust 加速"
     assert config.RUST_ACCEL is True
+
+
+def test_cfsolve_url_update_rejects_query_and_fragment(monkeypatch) -> None:
+    """
+    cfsolve 服务地址由字段策略拦下 query 与 fragment，避免令牌随地址进入设置快照。
+    """
+    config = Settings(CFSOLVE_URL="http://cfsolve.local:8080")
+    persisted: list[tuple[Any, ...]] = []
+
+    def persist_setting(*args: Any) -> tuple[bool, str]:
+        """
+        记录本应发生的持久化，避免测试写入真实配置文件。
+        """
+        persisted.append(args)
+        return True, ""
+
+    monkeypatch.setattr(
+        type(config), "update_env_config", staticmethod(persist_setting)
+    )
+
+    success, message = config.update_setting(
+        "CFSOLVE_URL", "http://cfsolve.local:8080?token=leaked"
+    )
+
+    assert success is False
+    assert "query" in message
+    assert persisted == []
+    assert config.CFSOLVE_URL == "http://cfsolve.local:8080"
