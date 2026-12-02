@@ -399,6 +399,8 @@ def test_sdk_cloudflare_solvers_return_not_configured_without_raising(
 
     assert result.ok is False
     assert result.code == "not_configured"
+    # 未配置是配置问题：不可重试，插件据此把它归入持久类而不是下一轮白跑。
+    assert result.retryable is False
     assert not http.posts
 
 

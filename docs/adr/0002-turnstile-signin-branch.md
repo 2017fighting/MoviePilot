@@ -57,6 +57,11 @@ res = session.post_res(form.action, data={**form.hidden_inputs, form.response_fi
 - **探测 GET 也用解盾身份**：部分 NexusPHP 把 token 与 `$_SESSION` 里的 UA 比对，GET 用站点 UA、POST 用
   解盾 UA 会被拒。代价是 `find_turnstile_form` 为 `None` 的站点（绝大多数）多发了一次用 profile UA 的
   GET——可接受，因为 `identity()` 为 `None` 时根本不发。
+- **实现顺序（2026-12-01 落地后补记）**：通用路径先用**站点 UA** 读完签到页并做「已签到」判定，只有页面
+  里确实有签到表单内的 Turnstile 时才查身份、再用解盾身份重新 GET 一次（`res.url` 作为解盾与提交的地址），
+  之后解盾 → 提交 → 回读全部同一身份、同一 session。首探只读不提交，跨 UA 的风险只落在**提交**上，而提交
+  用的就是解盾身份；绝大多数无 Turnstile 的站点因此不多付一次身份查询与一次 GET。上面那条「探测 GET 也用
+  解盾身份」指的是**解盾前的那次 GET**，仍然成立。
 - **`render=True` 路径不支持**：宿主 `get_page_source` 返回 `page.content()`，是 DOM 序列化，Turnstile
   写进 input `.value` 的 token 不会出现在里面；页面不等组件完成；`page.close()`/`context.close()` 在
   返回前执行，没有可复用的 session。直接报「浏览器仿真不能代提交 Turnstile 签到，请关闭该站点浏览器仿真」。
@@ -113,6 +118,10 @@ POST 收到 429 + `cf-mitigated: challenge`：文案「签到提交被 Cloudflar
   `challenge_page_not_cleared`（要改配置或开浏览器仿真）、`unauthorized` / `unknown_profile` /
   `proxy_required` / `invalid_proxy` / `invalid_request` / `payload_too_large` / `not_found` /
   `method_not_allowed`（要改配置）。理由：持久类每个 cron 周期重试一次是白占线程 4 分钟、且永远不成功。
+- Turnstile 分支**自己**的探测 / 提交失败也带 code：探测非 200 → `probe_http_error`（持久类）；提交非 200
+  时看 `cf-mitigated`，为 `challenge` → `submit_challenged`（持久类，文案按 D6），否则 `submit_http_error`
+  （持久类）。状态码只进日志，文案不写状态码——否则 `429` 会被 `_HTTP_STATUS 429` 规则归到「频率受限」，
+  而 Turnstile 分支的失败一律归「解盾服务异常」。`not_configured` 在宿主侧 `retryable=False`，与这里的分类一致。
 - `notification.py` 新规则「Turnstile 解盾服务异常」**插在 `_FAILURE_RULES` 首位**（`_LOGIN_FAILURE`
   的 `unauthorized` / `token` 匹配在 `Cloudflare` 规则之前，会抢先归类），匹配键用「解盾服务」。
 - `auto_cf` 由**重试关键词**（默认 `"错误|失败"`）触发，与通知分类无关；文案沿用「签到失败，」前缀会

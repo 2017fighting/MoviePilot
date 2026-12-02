@@ -339,7 +339,8 @@ def query_identity() -> CfSolveResult:
     endpoint = service_endpoint()
     profile = profile_name()
     if not endpoint or not profile:
-        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=True)
+        # 未配置是配置问题而不是后端故障：重发不会变好，不该被当成可重试。
+        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=False)
     response = RequestUtils(headers=_request_headers(), timeout=_QUEUE_BUDGET_SECONDS).get_res(f"{endpoint}/")
     data: Any = None
     if response is not None:
@@ -385,7 +386,7 @@ def solve_clearance(url: str, proxy: str, timeout: int) -> CfSolveResult:
     endpoint = service_endpoint()
     profile = profile_name()
     if not endpoint or not profile:
-        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=True)
+        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=False)
     max_timeout_ms = _max_timeout_ms(timeout)
     payload = {
         "url": url,
@@ -667,7 +668,7 @@ def solve_turnstile(
     endpoint = service_endpoint()
     profile = profile_name()
     if not endpoint or not profile:
-        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=True)
+        return CfSolveResult(ok=False, code=_UNCONFIGURED_CODE, retryable=False)
     max_timeout_ms = _max_timeout_ms(timeout)
     payload: dict[str, Any] = {
         "url": url,
