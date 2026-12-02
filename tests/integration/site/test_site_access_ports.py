@@ -142,6 +142,139 @@ def test_rss_link_uses_selected_fake_access_port(render: bool) -> None:
     assert calls == ["browser" if render else "http"]
 
 
+@pytest.mark.parametrize("proxy", [False, True])
+def test_rss_render_port_receives_proxy_state_and_login_requirement(proxy: bool) -> None:
+    """
+    RSS 页面渲染应声明站点代理状态，并恒声明需要登录态页面。
+    """
+    calls: list[dict] = []
+
+    class BrowserPort:
+        """
+        记录渲染调用的 RSS 浏览器假端口。
+        """
+
+        @staticmethod
+        def render(**kwargs):
+            """
+            记录调用并返回包含 RSS 地址的页面。
+            """
+            calls.append(kwargs)
+            return '<a href="https://feed.test/rss">rss</a>'
+
+    configure_rss_ports(
+        http=_UnusedPort(), browser=BrowserPort(), parser=_UnusedPort()
+    )
+
+    RssHelper().get_rss_link("https://zhuque.in/", "cookie", "ua", proxy=proxy)
+
+    assert calls[0]["use_proxy"] is proxy
+    assert calls[0]["require_login"] is True
+
+
+def test_browser_adapters_forward_proxy_state_login_requirement_and_identity(monkeypatch) -> None:
+    """
+    三个浏览器窄端口实现应把代理三态、登录态页面要求与浏览器标识原样交给浏览器助手。
+    """
+    calls: list[tuple[str, dict]] = []
+
+    class Helper:
+        """
+        记录浏览器助手收到的关键字入参。
+        """
+
+        @staticmethod
+        def get_page_source(**kwargs):
+            """
+            记录页面读取入参并返回源码。
+            """
+            calls.append(("get_page_source", kwargs))
+            return "<html>ok</html>"
+
+        @staticmethod
+        def action(**kwargs):
+            """
+            记录受控登录入参。
+            """
+            calls.append(("action", kwargs))
+            return None, None, "登录失败"
+
+    def login_callback(_page) -> tuple:
+        """
+        作为受控登录回调占位，用例只关心入参是否原样传递。
+        """
+        return None, None, "登录失败"
+
+    monkeypatch.setattr(site_composition, "PlaywrightHelper", Helper)
+
+    site_source = site_composition._SiteBrowserAdapter().render(
+        url="https://site.test/",
+        cookies="sid=1",
+        ua="Site UA",
+        proxies={"server": "http://proxy.test:8080"},
+        timeout=30,
+        require_login=True,
+        use_proxy=False,
+    )
+    rss_source = site_composition._RssBrowserAdapter().render(
+        url="https://rss.test/",
+        cookie="sid=2",
+        ua="Rss UA",
+        proxies=None,
+        timeout=40,
+        require_login=True,
+        use_proxy=True,
+    )
+    site_composition._CookieBrowserAdapter().action(
+        url="https://login.test/",
+        callback=login_callback,
+        proxies=None,
+        timeout=50,
+        use_proxy=False,
+        ua="Login UA",
+    )
+
+    assert site_source == "<html>ok</html>"
+    assert rss_source == "<html>ok</html>"
+    assert calls == [
+        (
+            "get_page_source",
+            {
+                "url": "https://site.test/",
+                "cookies": "sid=1",
+                "ua": "Site UA",
+                "proxies": {"server": "http://proxy.test:8080"},
+                "timeout": 30,
+                "require_login": True,
+                "use_proxy": False,
+            },
+        ),
+        (
+            "get_page_source",
+            {
+                "url": "https://rss.test/",
+                "cookies": "sid=2",
+                "ua": "Rss UA",
+                "proxies": None,
+                "timeout": 40,
+                "require_login": True,
+                "use_proxy": True,
+            },
+        ),
+        (
+            "action",
+            {
+                "url": "https://login.test/",
+                "callback": login_callback,
+                "proxies": None,
+                "timeout": 50,
+                "use_proxy": False,
+                "ua": "Login UA",
+            },
+        ),
+    ]
+
+
 def test_torrent_fake_port_preserves_rate_limit_message(monkeypatch) -> None:
     """
     种子下载限流分支继续保留旧五元组与中文错误。

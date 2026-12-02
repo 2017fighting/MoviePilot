@@ -107,7 +107,10 @@ function install_browser_kernel() {
     emulation="$(normalize_env_value "${emulation}")"
     local proxy="${HTTPS_PROXY:-${https_proxy:-${PROXY_HOST:-}}}"
 
-    if [ "${emulation}" != "cloakbrowser" ] && [ "${emulation}" != "flaresolverr" ] && [ -n "${emulation}" ]; then
+    # 已知仿真后端白名单：cfsolve 与 flaresolverr 不依赖本机内核，但宿主会把可重试失败回退到
+    # CloakBrowser，所以任何取值下都仍安装内核；只有白名单之外的取值才提示已按 CloakBrowser 处理。
+    if [ "${emulation}" != "cloakbrowser" ] && [ "${emulation}" != "flaresolverr" ] \
+        && [ "${emulation}" != "cfsolve" ] && [ -n "${emulation}" ]; then
         WARN "浏览器仿真类型 ${emulation} 已按 CloakBrowser 处理。"
     fi
 

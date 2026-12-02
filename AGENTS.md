@@ -106,3 +106,16 @@ After all fixes and generated updates, rerun affected gates and inspect `git dif
 | User-visible configuration or initialization | Docs, help text, setup/init flows, tests |
 | New skill | `skills/<name>/SKILL.md` with YAML front matter |
 | Module ownership/import paths | Rule 05, Compat manifest, public SDK exports, architecture/compatibility tests |
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as local markdown under `.scratch/<feature-slug>/`; there is no external tracker. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five triage roles are the `Status:` values of an issue file. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.

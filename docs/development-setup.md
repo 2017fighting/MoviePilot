@@ -107,6 +107,45 @@ UV_PROJECT_ENVIRONMENT="${MOVIEPILOT_WORKSPACE}/.venv-test" \
 - 队列协调当前宿主进程内的调用。多个独立 MoviePilot 进程或外部程序共用同一个 key 时，
   各进程队列不能合并计算授权额度，应另行协调浏览器服务和授权容量。
 
+#### cfsolve 仿真后端
+
+站点开启「浏览器仿真」后，页面读取走 `BROWSER_EMULATION` 选定的**仿真后端**，取值 `cloakbrowser` /
+`flaresolverr` / `cfsolve`，其他值一律按 `cloakbrowser` 处理。`cfsolve` 对接外部 cfsolve-server
+（无浏览器内核的解盾服务），设计取舍见 [ADR-0001](adr/0001-cfsolve-credentials-are-per-read.md)，
+术语见 [GLOSSARY](../GLOSSARY.md)。
+
+**设置项**（服务地址与 profile 任一为空都视为未配置 cfsolve，`debug` 日志后静默沿用浏览器流程）：
+
+| 键 | 含义 | 默认 |
+| --- | --- | --- |
+| `CFSOLVE_URL` | cfsolve-server 服务地址；不得包含 query 或 fragment，令牌请填到 `CFSOLVE_TOKEN` | 空（未配置） |
+| `CFSOLVE_TOKEN` | 服务端 Bearer token；服务端未设置 `CFSOLVE_SERVER_TOKEN` 时留空 | 空 |
+| `CFSOLVE_PROFILE` | **解盾身份**（profile 名，取值见服务 `GET /` 的 `profiles`），**必填**。cfsolve 模式下站点配置的 User-Agent 在那次读取里不生效，换身份改这里 | 空（未配置） |
+| `CFSOLVE_MAX_TIMEOUT` | 单次解盾上限（秒）；映射为毫秒后按服务端 35～180 秒钳制，排队另有 30 秒预算 | `0`，即取站点超时 |
+
+**出口约束**：`cf_clearance` 绑定**解盾出口**与**解盾身份**，而解盾出口是 cfsolve-server 所在主机的出口，
+不是 MoviePilot 的。「直连」只在服务与 MoviePilot 同一网络出口（同主机 / 同网络命名空间 / 同 NAT）时成立。
+服务部署在另一出口又没配代理时，宿主解盾成功、随后的重取却从 MoviePilot 自己的出口发出，clearance
+必废；此时日志会出现一条带 `code` / `proxy` / `request_id` 的 `warn`「cfsolve 解盾后重取仍命中挑战页」。
+这是诊断信号而不是凭证过期，处理方式是给 cfsolve 配一个 MoviePilot 也能走的代理，或把服务挪到同一出口。
+
+**代理**：解盾出口按站点「是否使用代理」三态解析。站点关闭「使用代理」时 cfsolve 真的直连，
+**不**回退全局代理；站点开启时把代理原样传给服务（支持 `http` / `https` / `socks5` / `socks5h`；
+凭据里含 `@` `:` 等字符时按 URL 编码**一次**写进配置，宿主不再二次编码）；站点未指定时才回退
+`PROXY_HOST`，其次 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，仍为空才直连。
+
+**失败分流**（按错误码与可重试性，不按 HTTP 状态类；所有 cfsolve 失败日志都带 `request_id`，便于与服务端日志对齐）：
+
+| 情形 | 处理 |
+| --- | --- |
+| 可重试码（`upstream_unreachable` / `cloudflare_rejected` / `solve_timeout` / `queue_full` / `queue_timeout` 等）、服务不可达、非 JSON、客户端超时 | 回退 CloakBrowser 仿真，`warn` 带 `code` |
+| `clearance_submit_unknown`（clearance 表单已提交、结果未知） | 直接失败，**不回退、不重试**——回退等于把登录表单再提交一次 |
+| 配置类与能力边界类（`unauthorized` / `invalid_proxy` / `proxy_required` / `unknown_profile` / `invalid_request` / `payload_too_large` / `not_found` / `method_not_allowed` / `unsupported_challenge`） | 直接失败，`error` 带 `code` |
+| 服务确认当前无盾但源站非 2xx | 直接失败，`warn` 带上游状态码，不回退 |
+
+**一次性凭证**：`cf_clearance` / `__cf_bm` 只在本次页面读取或受控登录内使用，不写回站点配置、不进任何缓存、
+不跨任务复用。Docker 镜像在 cfsolve 模式下仍安装 CloakBrowser 浏览器内核，作为上述回退路径的依赖。
+
 ### 2.1 本地启动脚本
 
 不需要打开 IDE 时，可以直接使用仓库内的启动脚本。脚本会自动定位项目根目录和虚拟环境，并以模块方式启动后端，避免 `ModuleNotFoundError: No module named 'app'`。

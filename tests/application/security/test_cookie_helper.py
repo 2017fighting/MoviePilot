@@ -2,6 +2,7 @@
 验证 Cookie 登录的表单识别、验证码重试和同源跳转。
 """
 
+import pytest
 from lxml import etree
 
 from app.application.security.cookie import (
@@ -356,6 +357,64 @@ def test_cookie_login_follows_same_origin_login_link():
         ('//input[@name="username"]', "moviepilot"),
         ('//input[@name="password"]', "secret-password"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("use_proxy", "ua"),
+    [(False, None), (True, None), (None, "Pinned UA")],
+)
+def test_cookie_login_forwards_proxy_state_and_identity(
+    use_proxy: bool | None, ua: str | None
+) -> None:
+    """
+    受控登录端口应收到站点代理状态与显式浏览器标识，未指定时保持空值。
+    """
+    page = _CookiePage()
+    calls: list[dict] = []
+
+    class BrowserPort:
+        """
+        记录受控登录端口入参，并把登录回调运行在测试页面上。
+        """
+
+        @staticmethod
+        def action(**kwargs):
+            """
+            记录入参并执行登录回调。
+            """
+            calls.append(kwargs)
+            return kwargs["callback"](page)
+
+    class UnusedPort:
+        """
+        标记无验证码登录不得触达的端口。
+        """
+
+        def __getattr__(self, _name):
+            """
+            拒绝任何意外调用。
+            """
+            raise AssertionError("无验证码登录不应使用该端口")
+
+    configure_cookie_ports(browser=BrowserPort(), http=UnusedPort(), ocr=UnusedPort())
+    try:
+        cookie, _login_ua, message = CookieHelper().get_site_cookie_ua(
+            url="https://dicmusic.example/",
+            username="moviepilot",
+            password="secret-password",
+            proxies={"server": "http://proxy.test:8080"},
+            timeout=30,
+            use_proxy=use_proxy,
+            ua=ua,
+        )
+    finally:
+        reset_cookie_ports()
+
+    assert cookie == "session=authenticated; "
+    assert message == ""
+    assert calls[0]["use_proxy"] is use_proxy
+    assert calls[0]["ua"] == ua
+    assert calls[0]["proxies"] == {"server": "http://proxy.test:8080"}
 
 
 def test_cookie_login_rejects_cross_origin_login_link():

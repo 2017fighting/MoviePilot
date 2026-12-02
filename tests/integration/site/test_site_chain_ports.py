@@ -256,6 +256,100 @@ def test_browser_and_challenge_ports_keep_render_failure_semantics() -> None:
     assert browser.calls[0]["url"] == "https://protected.test/"
 
 
+@pytest.mark.parametrize(
+    ("proxy", "public", "expected_use_proxy", "expected_require_login"),
+    [
+        (1, 1, True, False),
+        (1, 0, True, True),
+        (0, 1, False, False),
+        (None, None, False, True),
+    ],
+)
+def test_render_port_receives_site_proxy_state_and_login_requirement(
+    proxy: Optional[int],
+    public: Optional[int],
+    expected_use_proxy: bool,
+    expected_require_login: bool,
+) -> None:
+    """
+    站点渲染端口应按站点配置收到代理状态与登录态页面要求，代理选择保持既有语义。
+    """
+    browser = _FakeBrowserPort("<html>ok</html>")
+    _configure(_FakeHttpPort(), browser=browser)
+    chain = _chain()
+    chain.runtime_config.proxy_server = {"server": "http://proxy.test:8080"}
+
+    chain._SiteChain__test(SiteSnapshot(
+        id=3,
+        name="Private",
+        domain="private.test",
+        url="https://private.test/",
+        public=public,
+        render=True,
+        proxy=proxy,
+    ))
+
+    call = browser.calls[0]
+    assert call["use_proxy"] is expected_use_proxy
+    assert call["require_login"] is expected_require_login
+    assert call["proxies"] == (
+        {"server": "http://proxy.test:8080"} if expected_use_proxy else None
+    )
+
+
+@pytest.mark.parametrize(
+    ("proxy", "expected_proxies"),
+    [(1, {"server": "http://proxy.test:8080"}), (0, None)],
+)
+def test_controlled_login_passes_site_proxy_state(monkeypatch, proxy: Optional[int],
+                                                  expected_proxies: Optional[dict]) -> None:
+    """
+    受控登录应为端口声明站点代理状态，并保持代理入参的原有选择。
+    """
+    login_calls: list[dict] = []
+
+    class LoginHelper:
+        """
+        记录站点登录入参并返回成功结果。
+        """
+
+        @staticmethod
+        def get_site_cookie_ua(**kwargs):
+            """
+            记录入参并返回登录结果。
+            """
+            login_calls.append(kwargs)
+            return "cookie", "ua", "登录成功"
+
+    class Repository:
+        """
+        回放站点保存结果。
+        """
+
+        @staticmethod
+        def update(_site_id: int, _mutation) -> SimpleNamespace:
+            """
+            返回不触发 RSS 补全的提交结果。
+            """
+            return SimpleNamespace(domain=None)
+
+    monkeypatch.setattr(site_module, "CookieHelper", LoginHelper)
+    chain = object.__new__(SiteChain)
+    chain.site_repository = Repository()
+    chain.runtime_config = SimpleNamespace(proxy_server={"server": "http://proxy.test:8080"})
+    site = SiteSnapshot(
+        id=4,
+        name="Login",
+        domain="login.test",
+        url="https://login.test/",
+        proxy=proxy,
+    )
+
+    assert chain.update_cookie(site, "user", "password") == (True, "登录成功")
+    assert login_calls[0]["use_proxy"] is bool(proxy)
+    assert login_calls[0]["proxies"] == expected_proxies
+
+
 @pytest.mark.parametrize("status_code", [403, 500])
 def test_private_site_error_response_cannot_pass_with_login_markers(status_code: int) -> None:
     """

@@ -11149,6 +11149,53 @@
         "target": ""
       }
     ],
+    "app.sdk.cloudflare": [
+      {
+        "kind": "import",
+        "name": "CfSolveIdentity",
+        "target": "app.adapters.network.cfsolve.CfSolveIdentity"
+      },
+      {
+        "kind": "import",
+        "name": "CfSolveResult",
+        "target": "app.adapters.network.cfsolve.CfSolveResult"
+      },
+      {
+        "kind": "import",
+        "name": "ClearanceSolution",
+        "target": "app.adapters.network.cfsolve.ClearanceSolution"
+      },
+      {
+        "kind": "import",
+        "name": "TurnstileSolution",
+        "target": "app.adapters.network.cfsolve.TurnstileSolution"
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "identity",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "proxy_url",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "query_identity",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "solve_clearance",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "solve_turnstile",
+        "target": ""
+      }
+    ],
     "app.sdk.config": [
       {
         "kind": "import",

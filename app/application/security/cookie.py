@@ -44,7 +44,8 @@ class CookieBrowserPort(Protocol):
     """
 
     def action(self, *, url: str, callback: Callable[[Any], CookieResult],
-               proxies: Optional[dict[str, Any]], timeout: Optional[int]) -> CookieResult:
+               proxies: Optional[dict[str, Any]], timeout: Optional[int],
+               use_proxy: Optional[bool] = None, ua: Optional[str] = None) -> CookieResult:
         """
         在受控页面会话内执行登录回调并返回兼容三元组。
 
@@ -54,6 +55,9 @@ class CookieBrowserPort(Protocol):
         :param callback: 在已创建页面会话内执行的登录回调，返回 Cookie 结果三元组
         :param proxies: 浏览器代理配置；None 表示不指定代理
         :param timeout: 浏览器操作超时，单位为秒；None 使用实现默认值
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定
+        :param ua: 本次登录使用的浏览器标识；None 表示由实现选择
         :return: 回调产生的 Cookie、User-Agent、错误说明三元组；浏览器未完成回调时沿用底层 None 回退
         """
 
@@ -551,7 +555,9 @@ class CookieHelper(CookieLoginFormMixin):
                            password: str,
                            two_step_code: Optional[str] = None,
                            proxies: Optional[dict[str, object]] = None,
-                           timeout: Optional[int] = None) -> Tuple[Optional[str], Optional[str], str]:
+                           timeout: Optional[int] = None,
+                           use_proxy: Optional[bool] = None,
+                           ua: Optional[str] = None) -> Tuple[Optional[str], Optional[str], str]:
         """
         获取站点 Cookie、User-Agent 和兼容错误消息。
 
@@ -561,6 +567,9 @@ class CookieHelper(CookieLoginFormMixin):
         :param two_step_code: 可选的二步验证码或密钥
         :param proxies: 浏览器代理配置；None 表示不指定代理
         :param timeout: 浏览器超时时间，单位为秒；None 使用实现默认值
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定
+        :param ua: 登录页使用的浏览器标识；None 表示由实现选择
         :return: Cookie、User-Agent 和错误说明；失败时保留原有空值与错误文本
         """
         return self._get_site_cookie_ua_impl(
@@ -570,6 +579,8 @@ class CookieHelper(CookieLoginFormMixin):
             two_step_code=two_step_code,
             proxies=proxies,
             timeout=timeout,
+            use_proxy=use_proxy,
+            ua=ua,
         )
 
     def _get_site_cookie_ua_impl(self,
@@ -578,7 +589,9 @@ class CookieHelper(CookieLoginFormMixin):
                                  password: str,
                                  two_step_code: Optional[str] = None,
                                  proxies: Optional[dict[str, object]] = None,
-                                 timeout: Optional[int] = None) -> Tuple[Optional[str], Optional[str], str]:
+                                 timeout: Optional[int] = None,
+                                 use_proxy: Optional[bool] = None,
+                                 ua: Optional[str] = None) -> Tuple[Optional[str], Optional[str], str]:
         """
         获取站点cookie和ua。
 
@@ -588,6 +601,9 @@ class CookieHelper(CookieLoginFormMixin):
         :param two_step_code: 二步验证码或密钥
         :param proxies: 代理
         :param timeout: 超时时间
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定
+        :param ua: 登录页使用的浏览器标识；None 表示由实现选择
         :return: Cookie、User-Agent 与错误说明组成的三元组
         """
 
@@ -762,7 +778,9 @@ class CookieHelper(CookieLoginFormMixin):
         return browser_port.action(url=url,
                                    callback=__page_handler,
                                    proxies=proxies,
-                                   timeout=timeout)
+                                   timeout=timeout,
+                                   use_proxy=use_proxy,
+                                   ua=ua)
 
     @staticmethod
     def __get_captcha_text(cookie: str, ua: str, code_url: str) -> str:

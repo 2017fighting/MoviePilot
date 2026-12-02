@@ -2,7 +2,7 @@
 验证配置值类型转换、保存后重载及敏感值日志保护。
 """
 
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
@@ -110,3 +110,48 @@ def test_rust_accel_update_uses_field_policy(monkeypatch) -> None:
     assert success is False
     assert message == "free-threaded 运行时必须启用 Rust 加速"
     assert config.RUST_ACCEL is True
+
+
+@pytest.mark.parametrize(
+    ("candidate", "rejected_fragment", "expected_url"),
+    [
+        ("http://cfsolve.local:8080?token=leaked", "query", "http://cfsolve.local:8080"),
+        ("http://cfsolve.local:8080#token=leaked", "fragment", "http://cfsolve.local:8080"),
+        ("http://cfsolve.local:9090", None, "http://cfsolve.local:9090"),
+    ],
+)
+def test_cfsolve_url_update_rejects_query_and_fragment(
+    monkeypatch, candidate: str, rejected_fragment: Optional[str], expected_url: str,
+) -> None:
+    """
+    cfsolve 服务地址由字段策略拦下 query 与 fragment，避免令牌随地址进入设置快照；干净地址照常写入。
+
+    :param monkeypatch: pytest 提供的可撤销替换工具
+    :param candidate: 待写入的服务地址
+    :param rejected_fragment: 应被拦下的地址组成部分；None 表示该地址合法
+    :param expected_url: 写入后应生效的服务地址
+    """
+    config = Settings(CFSOLVE_URL="http://cfsolve.local:8080")
+    persisted: list[tuple[Any, ...]] = []
+
+    def persist_setting(*args: Any) -> tuple[bool, str]:
+        """
+        记录本应发生的持久化，避免测试写入真实配置文件。
+        """
+        persisted.append(args)
+        return True, ""
+
+    monkeypatch.setattr(
+        type(config), "update_env_config", staticmethod(persist_setting)
+    )
+
+    success, message = config.update_setting("CFSOLVE_URL", candidate)
+
+    if rejected_fragment is None:
+        assert success is True
+        assert persisted == [("CFSOLVE_URL", candidate, candidate)]
+    else:
+        assert success is False
+        assert rejected_fragment in message
+        assert persisted == []
+    assert config.CFSOLVE_URL == expected_url

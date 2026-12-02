@@ -87,7 +87,8 @@ class RssBrowserPort(Protocol):
     """
 
     def render(self, *, url: str, cookie: str, ua: str,
-               proxies: Optional[dict[str, Any]], timeout: int) -> Optional[str]:
+               proxies: Optional[dict[str, Any]], timeout: int,
+               require_login: bool, use_proxy: Optional[bool] = None) -> Optional[str]:
         """
         渲染页面并返回源码。
 
@@ -96,6 +97,9 @@ class RssBrowserPort(Protocol):
         :param ua: 浏览器请求使用的 User-Agent
         :param proxies: 浏览器代理连接参数，None 表示不指定代理
         :param timeout: 浏览器页面获取的超时时间，单位为秒
+        :param require_login: 本次读取是否需要登录态页面；不区分该声明的后端按普通页面读取处理
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定
         :return: 渲染后的页面源码，获取失败时为 None
         """
 
@@ -520,7 +524,9 @@ class RssHelper:
                     cookie=cookie,
                     ua=ua,
                     proxies=get_chain_runtime_config_snapshot().proxy_server if proxy else None,
-                    timeout=timeout or 60
+                    timeout=timeout or 60,
+                    require_login=True,
+                    use_proxy=proxy,
                 )
             else:
                 if recipe.method == "get":

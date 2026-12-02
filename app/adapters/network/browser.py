@@ -19,6 +19,7 @@ from functools import partial, wraps
 from typing import Any, Callable, Optional, Protocol, cast
 from urllib.parse import urlparse
 
+from app.adapters.network import cfsolve
 from app.adapters.network.http import RequestUtils, cookie_parse
 from app.adapters.system.host import OwnedProcessTree
 from app.runtime.browser import (
@@ -2433,6 +2434,355 @@ class BrowserSessionHelper:
         return elements
 
 
+@dataclass(frozen=True)
+class _BrowserEmulationRequest:
+    """
+    一次浏览器仿真调用的入参，页面读取与受控登录共用同一份结构。
+
+    :ivar url: 要访问的页面地址
+    :ivar cookies: 调用方持有的 Cookie 请求头文本；未持有时为 None
+    :ivar ua: 调用方指定的浏览器标识；未指定时为 None
+    :ivar proxies: 浏览器代理配置；None 表示调用方未指定，后端沿用现有出口策略
+    :ivar timeout: 页面加载、解盾与导航的超时上限，单位为秒，已回退到默认值
+    :ivar use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+        None 表示调用方未指定
+    :ivar controlled_login: 本次调用是否为受控登录；登录回调会在浏览器内提交表单
+    :ivar require_login: 调用方是否需要登录态页面；受控登录不区分该声明，按需要登录态处理
+    """
+
+    url: str
+    cookies: Optional[str] = None
+    ua: Optional[str] = None
+    proxies: Optional[dict[str, Any]] = None
+    timeout: int = 60
+    use_proxy: Optional[bool] = None
+    controlled_login: bool = False
+    require_login: bool = True
+
+
+@dataclass(frozen=True)
+class _BrowserEmulationOutcome:
+    """
+    仿真后端对一次调用的处理结果，决定调用方是否还要启动浏览器。
+
+    后端可以直接交付页面，此时调用方只取页面源码；不交付时，Cookie 与浏览器标识是
+    启动浏览器要用的实际值，未解盾或未配置的后端原样带回入参。后端已判定本次调用失败时，
+    调用方直接返回空，既不再启动浏览器也不交付页面。
+
+    :ivar served: 后端是否已自行完成本次调用，为真时调用方不再启动浏览器
+    :ivar page_source: 后端交付的页面源码；None 表示后端没有带回页面
+    :ivar cookies: 启动浏览器时发送的 Cookie 请求头文本
+    :ivar user_agent: 启动浏览器时使用的浏览器标识
+    :ivar failed: 后端已判定本次调用失败，调用方返回空而不是回退浏览器；受控登录下
+        还意味着不启动浏览器、不执行登录回调
+    """
+
+    served: bool = False
+    page_source: Optional[str] = None
+    cookies: Optional[str] = None
+    user_agent: Optional[str] = None
+    failed: bool = False
+
+
+def _flaresolverr_cookie_header(cookies: list[dict[str, Any]]) -> str:
+    """
+    将 FlareSolverr 的 Cookie 列表拼成请求头文本。
+
+    :param cookies: 服务返回的 Cookie 列表，每项按 name 与 value 取值
+    :return: 形如 `name=value; name=value` 的请求头文本；无可用条目时返回空串
+    """
+    if not cookies:
+        return ""
+    return "; ".join([f"{c.get('name')}={c.get('value')}" for c in cookies if c and c.get('name') is not None])
+
+
+def _solve_with_flaresolverr(url: str,
+                             cookies: Optional[str] = None,
+                             proxy_config: Optional[dict[str, Any]] = None,
+                             timeout: Optional[int] = 60) -> Optional[dict[str, Any]]:
+    """
+    调用 FlareSolverr 解决 Cloudflare，返回服务给出的 solution。
+
+    参考: https://github.com/FlareSolverr/FlareSolverr
+
+    :param url: 要解盾的页面地址
+    :param cookies: 交给解盾服务的 Cookie 请求头文本，服务按数组形式使用
+    :param proxy_config: 浏览器形状的代理配置；带认证时改用 session 模式
+    :param timeout: 单次 HTTP 调用的超时上限，单位为秒；None 或 0 回退到 60 秒
+    :return: 服务返回的 solution；未配置地址、调用失败或响应异常时返回 None
+    """
+    flaresolverr_url = get_runtime_setting('FLARESOLVERR_URL')
+    if not flaresolverr_url:
+        logger.warn("未配置 FLARESOLVERR_URL，无法使用 FlareSolverr")
+        return None
+
+    fs_api = flaresolverr_url.rstrip("/") + "/v1"
+    session_id = None
+
+    try:
+        # 检查是否需要代理认证
+        need_proxy_auth = (proxy_config and proxy_config.get("server") and
+                           (proxy_config.get("username") or proxy_config.get("password")))
+
+        if need_proxy_auth:
+            # 使用 session 模式支持代理认证
+            logger.debug("检测到flaresolverr代理需要认证，使用 session 模式")
+
+            session_id = str(uuid.uuid4())
+            create_payload: dict[str, Any] = {
+                "cmd": "sessions.create",
+                "session": session_id
+            }
+
+            # 添加代理配置到会话创建请求
+            if proxy_config and proxy_config.get("server"):
+                proxy_payload: dict[str, Any] = {"url": proxy_config["server"]}
+                if proxy_config.get("username"):
+                    proxy_payload["username"] = proxy_config["username"]
+                if proxy_config.get("password"):
+                    proxy_payload["password"] = proxy_config["password"]
+                create_payload["proxy"] = proxy_payload
+
+            create_result = RequestUtils(content_type="application/json",
+                                         timeout=timeout or 60).post_json(url=fs_api, json=create_payload)
+            if not create_result or create_result.get("status") != "ok":
+                logger.error(
+                    f"创建 FlareSolverr 会话失败: {create_result.get('message') if create_result else '无响应'}")
+                return None
+
+            request_payload = {
+                "cmd": "request.get",
+                "url": url,
+                "session": session_id,
+                "maxTimeout": int(timeout or 60) * 1000,
+            }
+        else:
+            # 使用普通模式（无代理认证）
+            request_payload = {
+                "cmd": "request.get",
+                "url": url,
+                "maxTimeout": int(timeout or 60) * 1000,
+            }
+            # 添加代理配置（仅 URL，无认证）
+            if proxy_config and proxy_config.get("server"):
+                request_payload["proxy"] = {"url": proxy_config["server"]}
+
+        # 将 cookies 以数组形式传递给 FlareSolverr
+        if cookies:
+            try:
+                request_payload["cookies"] = cookie_parse(cookies, array=True)
+            except Exception as e:
+                logger.debug(f"解析 cookies 失败，忽略: {str(e)}")
+
+        data = RequestUtils(content_type="application/json",
+                            timeout=timeout or 60).post_json(url=fs_api, json=request_payload)
+        if not data:
+            logger.error("FlareSolverr 返回空响应")
+            return None
+        if data.get("status") != "ok":
+            logger.error(f"FlareSolverr 调用失败: {data.get('message')}")
+            return None
+        return data.get("solution")
+    except Exception as e:
+        logger.error(f"调用 FlareSolverr 失败: {str(e)}")
+        return None
+    finally:
+        if session_id:
+            try:
+                destroy_payload = {
+                    "cmd": "sessions.destroy",
+                    "session": session_id
+                }
+                RequestUtils(content_type="application/json",
+                             timeout=10).post_json(url=fs_api, json=destroy_payload)
+                logger.debug(f"已清理 FlareSolverr 会话: {session_id}")
+            except Exception as e:
+                logger.warning(f"清理 FlareSolverr 会话失败: {str(e)}")
+
+
+def _cloakbrowser_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    直接用浏览器读取页面，不改变调用方给出的 Cookie 与浏览器标识。
+
+    :param request: 本次调用的入参
+    :return: 未交付页面的结果，Cookie 与浏览器标识原样带回
+    """
+    return _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
+
+
+def _flaresolverr_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    先由 FlareSolverr 解盾，成功时带回服务的页面、Cookie 与浏览器标识。
+
+    服务未解出盾时按「未解盾」处理：原样带回入参，由调用方继续走浏览器流程。页面读取
+    直接使用服务返回的页面，受控登录只取 Cookie 与浏览器标识。
+
+    :param request: 本次调用的入参
+    :return: 解盾成功时已交付页面，否则为原样带回入参的结果
+    """
+    solution = _solve_with_flaresolverr(url=request.url,
+                                        cookies=request.cookies,
+                                        proxy_config=request.proxies,
+                                        timeout=request.timeout)
+    if not solution:
+        return _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
+    return _BrowserEmulationOutcome(served=True,
+                                    page_source=solution.get("response"),
+                                    cookies=_flaresolverr_cookie_header(solution.get("cookies", []))
+                                    or request.cookies,
+                                    user_agent=solution.get("userAgent") or request.ua)
+
+
+def _cfsolve_unconfigured(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    沿用浏览器流程：入参的 Cookie 与浏览器标识原样带回，供未配置与回退两种情形共用。
+
+    :param request: 本次调用的入参
+    :return: 原样带回入参的结果
+    """
+    return _BrowserEmulationOutcome(cookies=request.cookies, user_agent=request.ua)
+
+
+def _route_cfsolve_failure(result: cfsolve.CfSolveResult, request: _BrowserEmulationRequest,
+                           stage: str) -> _BrowserEmulationOutcome:
+    """
+    按 cfsolve 的错误码与可重试性分流一次失败，页面读取与受控登录共用这一处。
+
+    分流不按 HTTP 状态类：`clearance_submit_unknown` 已把表单提交出去，回退或重试都等于
+    再提交一次；可重试码、服务不可达、非 JSON 与超时是后端故障，交给浏览器；配置类与
+    能力边界类重发也不会有别的结果，直接失败。失败日志都带 code 与 request_id。
+
+    :param result: cfsolve 调用结果，必须是失败结果
+    :param request: 本次调用的入参，回退时原样带回
+    :param stage: 写进日志的阶段名，区分身份查询、页面解盾与登录页解盾
+    :return: 应回退浏览器时原样带回入参，否则标记 ``failed``
+    """
+    if cfsolve.should_fallback_to_browser(result):
+        logger.warning(
+            f"cfsolve {stage}失败，回退浏览器仿真（code={result.code}, proxy={result.proxy_host}, "
+            f"request_id={result.request_id}）"
+        )
+        return _cfsolve_unconfigured(request)
+    logger.error(
+        f"cfsolve {stage}失败，不重试也不回退（code={result.code}, retry_with={result.retry_with}, "
+        f"proxy={result.proxy_host}, request_id={result.request_id}）"
+    )
+    return _BrowserEmulationOutcome(failed=True)
+
+
+def _cfsolve_controlled_login(request: _BrowserEmulationRequest,
+                              proxy: str, identity: cfsolve.CfSolveResult) -> _BrowserEmulationOutcome:
+    """
+    受控登录的 cfsolve 分支：解登录页的盾，把服务 Cookie 与解盾身份交给浏览器登录回调。
+
+    登录前站点 Cookie 尚不存在，因此不合并入参 Cookie；解盾交回的 UA 必须与查询到的身份
+    逐字相等，不等就丢弃本次解盾，不回退——浏览器用自己的身份登录只会得到一份与 clearance
+    不配套的 Cookie。服务确认登录页无盾时仍由浏览器按解盾身份打开。
+
+    :param request: 本次调用的入参
+    :param proxy: 已解析的解盾出口
+    :param identity: 已查询成功的身份查询结果，其 ``user_agent`` 即解盾身份
+    :return: 交给浏览器登录时带服务 Cookie 与解盾身份；失败按 ``_route_cfsolve_failure`` 分流
+    """
+    solved = cfsolve.solve_clearance(url=request.url, proxy=proxy, timeout=request.timeout)
+    if not solved.ok:
+        if cfsolve.is_not_challenged(solved):
+            return _BrowserEmulationOutcome(user_agent=identity.user_agent)
+        return _route_cfsolve_failure(solved, request, "解登录页盾")
+    if solved.solution is None or solved.user_agent != identity.user_agent:
+        logger.error(
+            f"cfsolve 交回的 UA 与查询到的解盾身份不一致，丢弃本次解盾，不回退"
+            f"（proxy={solved.proxy_host}, request_id={solved.request_id}）"
+        )
+        return _BrowserEmulationOutcome(failed=True)
+    return _BrowserEmulationOutcome(cookies=solved.solution.cookie_header, user_agent=identity.user_agent)
+
+
+def _cfsolve_emulation(request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
+    """
+    由 cfsolve 解盾：页面读取用解盾身份与同一出口重取，受控登录把身份交给浏览器登录回调。
+
+    需要登录态的页面一律由 MoviePilot 自己重取：`/clearance` 不收站点 cookie，交回的页面是
+    未登录视角。公开页当前无盾时例外：无盾分支根本没解出 clearance，重取是整条流程里唯一
+    没有 clearance 的请求，它自己会被再次挑战；此时服务已为确认而抓下的页面直接交付，不发
+    第二次请求。未配置后端时沿用浏览器流程，与受控登录同一条规则。
+
+    :param request: 本次调用的入参
+    :return: 直接交付或重取成功时交付页面；需回退时原样带回入参；已判定失败时标记 ``failed``
+    """
+    if not cfsolve.is_configured():
+        logger.debug("未配置 CFSOLVE_URL 或 CFSOLVE_PROFILE，跳过 cfsolve 后端")
+        return _cfsolve_unconfigured(request)
+    proxy = cfsolve.resolve_proxy(request.proxies, request.use_proxy)
+    identity = cfsolve.query_identity()
+    if not identity.ok:
+        return _route_cfsolve_failure(identity, request, "身份查询")
+    if request.controlled_login:
+        return _cfsolve_controlled_login(request, proxy, identity)
+    solved = cfsolve.solve_clearance(url=request.url, proxy=proxy, timeout=request.timeout)
+    cookie_header = request.cookies or ""
+    if solved.ok and solved.solution is not None:
+        if solved.user_agent != identity.user_agent:
+            logger.error(
+                f"cfsolve 交回的 UA 与查询到的解盾身份不一致，丢弃本次解盾"
+                f"（proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(failed=True)
+        cookie_header = cfsolve.merge_cookie_header(request.cookies, solved.solution.cookie_header)
+    elif cfsolve.is_not_challenged(solved):
+        if not _upstream_ok(solved.upstream_status):
+            logger.warning(
+                f"cfsolve 确认无盾但源站返回 {solved.upstream_status}，本次页面读取失败"
+                f"（code={solved.code}, proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(failed=True)
+        # 公开页直接交付服务带回的那一份；老版服务没带回页面时退化为重取。
+        if not request.require_login and solved.page is not None:
+            logger.debug(
+                f"cfsolve 确认无盾，直接交付服务带回的页面"
+                f"（status={solved.page.status}, proxy={solved.proxy_host}, request_id={solved.request_id}）"
+            )
+            return _BrowserEmulationOutcome(
+                served=True, page_source=solved.page.html, user_agent=identity.user_agent,
+            )
+    else:
+        return _route_cfsolve_failure(solved, request, "解盾")
+    user_agent = solved.user_agent or identity.user_agent
+    source = cfsolve.refetch_page(
+        request.url,
+        cookie_header=cookie_header,
+        user_agent=user_agent,
+        proxy=proxy,
+        timeout=request.timeout,
+        request_id=solved.request_id,
+    )
+    if source is None:
+        return _BrowserEmulationOutcome(failed=True)
+    return _BrowserEmulationOutcome(
+        served=True, page_source=source, cookies=cookie_header, user_agent=user_agent,
+    )
+
+
+def _upstream_ok(status: Optional[int]) -> bool:
+    """
+    判断源站状态码是否属于 2xx。
+
+    :param status: 源站状态码；未知时为 None
+    :return: 状态码落在 200～299 时返回 True
+    """
+    return status is not None and 200 <= status < 300
+
+
+
+# 浏览器仿真后端的处理函数表；新增后端只需在此登记一项。
+# 未设置或未知取值按 cloakbrowser 处理，禁止让取值拼写差异落到异常上。
+_EMULATIONS: dict[str, Callable[[_BrowserEmulationRequest], _BrowserEmulationOutcome]] = {
+    "cloakbrowser": _cloakbrowser_emulation,
+    "flaresolverr": _flaresolverr_emulation,
+    "cfsolve": _cfsolve_emulation,
+}
+
+
 class PlaywrightHelper:
     """
     为旧插件浏览器调用提供统一的 CloakBrowser 适配。
@@ -2468,111 +2818,15 @@ class PlaywrightHelper:
                                       humanize=get_runtime_setting('CLOAKBROWSER_HUMANIZE'),
                                       human_preset=get_runtime_setting('CLOAKBROWSER_HUMAN_PRESET'))
 
-    @staticmethod
-    def __fs_cookie_str(cookies: list[dict[str, Any]]) -> str:
+    def __emulate(self, request: _BrowserEmulationRequest) -> _BrowserEmulationOutcome:
         """
-        将 FlareSolverr Cookie 列表转换为请求头字符串。
+        按当前仿真类型查表，交给登记的后端处理函数。
+
+        :param request: 本次调用的入参
+        :return: 后端处理结果；未设置或未知取值按 cloakbrowser 处理
         """
-        if not cookies:
-            return ""
-        return "; ".join([f"{c.get('name')}={c.get('value')}" for c in cookies if c and c.get('name') is not None])
-
-    @staticmethod
-    def __flaresolverr_request(url: str,
-                               cookies: Optional[str] = None,
-                               proxy_config: Optional[dict[str, Any]] = None,
-                               timeout: Optional[int] = 60) -> Optional[dict[str, Any]]:
-        """
-        调用 FlareSolverr 解决 Cloudflare 并返回 solution 结果
-        参考: https://github.com/FlareSolverr/FlareSolverr
-        """
-        flaresolverr_url = get_runtime_setting('FLARESOLVERR_URL')
-        if not flaresolverr_url:
-            logger.warn("未配置 FLARESOLVERR_URL，无法使用 FlareSolverr")
-            return None
-
-        fs_api = flaresolverr_url.rstrip("/") + "/v1"
-        session_id = None
-
-        try:
-            # 检查是否需要代理认证
-            need_proxy_auth = (proxy_config and proxy_config.get("server") and
-                               (proxy_config.get("username") or proxy_config.get("password")))
-
-            if need_proxy_auth:
-                # 使用 session 模式支持代理认证
-                logger.debug("检测到flaresolverr代理需要认证，使用 session 模式")
-
-                session_id = str(uuid.uuid4())
-                create_payload: dict[str, Any] = {
-                    "cmd": "sessions.create",
-                    "session": session_id
-                }
-
-                # 添加代理配置到会话创建请求
-                if proxy_config and proxy_config.get("server"):
-                    proxy_payload: dict[str, Any] = {"url": proxy_config["server"]}
-                    if proxy_config.get("username"):
-                        proxy_payload["username"] = proxy_config["username"]
-                    if proxy_config.get("password"):
-                        proxy_payload["password"] = proxy_config["password"]
-                    create_payload["proxy"] = proxy_payload
-
-                create_result = RequestUtils(content_type="application/json",
-                                             timeout=timeout or 60).post_json(url=fs_api, json=create_payload)
-                if not create_result or create_result.get("status") != "ok":
-                    logger.error(
-                        f"创建 FlareSolverr 会话失败: {create_result.get('message') if create_result else '无响应'}")
-                    return None
-
-                request_payload = {
-                    "cmd": "request.get",
-                    "url": url,
-                    "session": session_id,
-                    "maxTimeout": int(timeout or 60) * 1000,
-                }
-            else:
-                # 使用普通模式（无代理认证）
-                request_payload = {
-                    "cmd": "request.get",
-                    "url": url,
-                    "maxTimeout": int(timeout or 60) * 1000,
-                }
-                # 添加代理配置（仅 URL，无认证）
-                if proxy_config and proxy_config.get("server"):
-                    request_payload["proxy"] = {"url": proxy_config["server"]}
-
-            # 将 cookies 以数组形式传递给 FlareSolverr
-            if cookies:
-                try:
-                    request_payload["cookies"] = cookie_parse(cookies, array=True)
-                except Exception as e:
-                    logger.debug(f"解析 cookies 失败，忽略: {str(e)}")
-
-            data = RequestUtils(content_type="application/json",
-                                timeout=timeout or 60).post_json(url=fs_api, json=request_payload)
-            if not data:
-                logger.error("FlareSolverr 返回空响应")
-                return None
-            if data.get("status") != "ok":
-                logger.error(f"FlareSolverr 调用失败: {data.get('message')}")
-                return None
-            return data.get("solution")
-        except Exception as e:
-            logger.error(f"调用 FlareSolverr 失败: {str(e)}")
-            return None
-        finally:
-            if session_id:
-                try:
-                    destroy_payload = {
-                        "cmd": "sessions.destroy",
-                        "session": session_id
-                    }
-                    RequestUtils(content_type="application/json",
-                                 timeout=10).post_json(url=fs_api, json=destroy_payload)
-                    logger.debug(f"已清理 FlareSolverr 会话: {session_id}")
-                except Exception as e:
-                    logger.warning(f"清理 FlareSolverr 会话失败: {str(e)}")
+        handler = _EMULATIONS.get(self.__browser_emulation(), _cloakbrowser_emulation)
+        return handler(request)
 
     def action(self, url: str,
                callback: Callable[[BrowserPage], Any],
@@ -2580,21 +2834,25 @@ class PlaywrightHelper:
                ua: Optional[str] = None,
                proxies: Optional[dict[str, Any]] = None,
                headless: Optional[bool] = False,
-               timeout: Optional[int] = 60) -> Any:
+               timeout: Optional[int] = 60,
+               use_proxy: Optional[bool] = None) -> Any:
         """
         访问页面并在受控浏览器会话内执行回调，结束后关闭页面与上下文。
 
-        配置 FlareSolverr 时优先使用其返回的 Cookie 和浏览器标识，回调不可把页面留到会话外使用。
-        异常会记录日志；关闭异常不会覆盖已经获得的回调结果。
+        仿真后端（如 FlareSolverr）可替换本次使用的 Cookie 与浏览器标识；回调不可把页面留到
+        会话外使用。异常会记录日志；关闭异常不会覆盖已经获得的回调结果。
 
         :param url: 要访问的页面地址
         :param callback: 接收页面对象并返回业务结果的同步回调
-        :param cookies: 初始 Cookie 请求头文本；可被 FlareSolverr 结果替代
-        :param ua: 浏览器标识；可被 FlareSolverr 结果替代
+        :param cookies: 初始 Cookie 请求头文本；可被后端结果替代
+        :param ua: 浏览器标识；可被后端结果替代
         :param proxies: 浏览器代理配置；None 表示未指定
         :param headless: 是否使用无头模式，默认使用有界面模式
         :param timeout: 导航超时，单位为秒；None 或 0 回退到 60 秒
-        :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
+        :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None，仿真后端
+            判定本次登录终局失败时同样返回 None
         """
         timeout = timeout or 60
         result = None
@@ -2602,25 +2860,28 @@ class PlaywrightHelper:
             context = None
             page = None
             try:
-                # 如果配置使用 FlareSolverr，先通过其获取清除后的 cookies 与 UA
-                fs_cookie_header = None
-                fs_ua = None
-                if self.__browser_emulation() == "flaresolverr":
-                    solution = self.__flaresolverr_request(url=url, cookies=cookies,
-                                                           proxy_config=proxies, timeout=timeout)
-                    if solution:
-                        fs_cookie_header = self.__fs_cookie_str(solution.get("cookies", []))
-                        fs_ua = solution.get("userAgent")
+                outcome = self.__emulate(_BrowserEmulationRequest(
+                    url=url,
+                    cookies=cookies,
+                    ua=ua,
+                    proxies=proxies,
+                    timeout=timeout,
+                    use_proxy=use_proxy,
+                    controlled_login=True,
+                ))
+                # 后端已判定本次登录失败时不启动浏览器：回调会提交登录表单，不能再给它一次机会。
+                # 失败原因已由后端带 code 与 request_id 记录，这里不再叠加一条网页操作失败的日志。
+                if outcome.failed:
+                    return None
 
                 context = self.__launch_cloakbrowser_context(headless=bool(headless),
-                                                             user_agent=fs_ua or ua,
+                                                             user_agent=outcome.user_agent,
                                                              proxies=proxies)
                 page = context.new_page()
 
-                # 优先使用 FlareSolverr 返回，其次使用入参
-                merged_cookie = fs_cookie_header or cookies
-                if merged_cookie:
-                    page.set_extra_http_headers({"cookie": merged_cookie})
+                # 后端已解盾时用其 Cookie 与标识，否则保持入参。
+                if outcome.cookies:
+                    page.set_extra_http_headers({"cookie": outcome.cookies})
 
                 page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
                 try:
@@ -2653,11 +2914,15 @@ class PlaywrightHelper:
                         ua: Optional[str] = None,
                         proxies: Optional[dict[str, Any]] = None,
                         headless: Optional[bool] = False,
-                        timeout: Optional[int] = 60) -> Optional[str]:
+                        timeout: Optional[int] = 60,
+                        require_login: bool = True,
+                        use_proxy: Optional[bool] = None) -> Optional[str]:
         """
-        获取网页源码，优先尝试配置的 FlareSolverr，再回退到浏览器读取。
+        获取网页源码，后端由 `BROWSER_EMULATION` 查表决定。
 
-        浏览器路径会等待挑战页标题消失或达到期限，读取结束后释放页面和上下文。
+        FlareSolverr 解盾成功时直接交付其页面；cfsolve 只在公开页当前无盾且服务带回页面时
+        直接交付（`require_login` 为假），其余情况（含未配置与解盾失败）都回退到浏览器读取
+        或由后端自己重取。浏览器路径会等待挑战页标题消失或达到期限，读取结束后释放页面和上下文。
 
         :param url: 要读取的页面地址
         :param cookies: 发送给页面的 Cookie 请求头文本
@@ -2665,30 +2930,43 @@ class PlaywrightHelper:
         :param proxies: 浏览器代理配置；None 表示未指定
         :param headless: 是否使用无头模式，默认使用有界面模式
         :param timeout: 页面加载与挑战等待上限，单位为秒；None 或 0 回退到 60 秒
+        :param require_login: 调用方是否需要登录态页面；为假时 cfsolve 对当前无盾的公开页直接交付
+            服务带回的页面，不发第二次请求；不区分该声明的后端按普通页面读取处理
+        :param use_proxy: 站点是否使用代理；False 表示站点明确直连，True 表示使用代理，
+            None 表示调用方未指定，现有后端都只按 proxies 入参决定出口
         :return: 获取到的 HTML 文本；未取得源码时返回 None
         """
         timeout = timeout or 60
         source = None
-        # 如果配置为 FlareSolverr，则直接调用获取页面源码
-        if self.__browser_emulation() == "flaresolverr":
-            try:
-                solution = self.__flaresolverr_request(url=url, cookies=cookies,
-                                                       proxy_config=proxies, timeout=timeout)
-                if solution:
-                    return solution.get("response")
-            except Exception as e:
-                logger.error(f"FlareSolverr 获取源码失败: {str(e)}")
+        # 后端已交付页面时不再启动浏览器；分发本身出错时沿用入参继续浏览器读取。
+        outcome = _BrowserEmulationOutcome(cookies=cookies, user_agent=ua)
+        try:
+            outcome = self.__emulate(_BrowserEmulationRequest(
+                url=url,
+                cookies=cookies,
+                ua=ua,
+                proxies=proxies,
+                timeout=timeout,
+                use_proxy=use_proxy,
+                require_login=require_login,
+            ))
+        except Exception as e:
+            logger.error(f"仿真后端获取源码失败: {str(e)}")
+        if outcome.served:
+            return outcome.page_source
+        if outcome.failed:
+            return None
         try:
             context = None
             page = None
             try:
                 context = self.__launch_cloakbrowser_context(headless=bool(headless),
-                                                             user_agent=ua,
+                                                             user_agent=outcome.user_agent,
                                                              proxies=proxies)
                 page = context.new_page()
 
-                if cookies:
-                    page.set_extra_http_headers({"cookie": cookies})
+                if outcome.cookies:
+                    page.set_extra_http_headers({"cookie": outcome.cookies})
 
                 page.goto(url, wait_until="load", timeout=timeout * 1000)
 
