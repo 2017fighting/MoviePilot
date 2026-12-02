@@ -6,6 +6,8 @@
 （`identity().user_agent` 或结果里的 `user_agent`）与代理（`proxy_url()`）自己发请求，并核对
 结果里的 `proxy_host` 与本次实际出口一致；用别的 UA 或出口导致凭证失效不在门面责任内。
 解出的 `cf_clearance` 与 turnstile token 都是一次性凭证，不写回配置、不进缓存。
+身份查询有两个入口：`identity()` 把失败折叠成 None，`query_identity()` 原样带出错误码与可重试性，
+需要按配置错误 / 服务不可达分流的插件用后者。
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ __all__ = [
     "TurnstileSolution",
     "identity",
     "proxy_url",
+    "query_identity",
     "solve_clearance",
     "solve_turnstile",
 ]
@@ -41,6 +44,21 @@ def identity() -> Optional[CfSolveIdentity]:
     :return: 解盾身份；服务未配置、不可达或 profile 未知时为 None
     """
     from app.adapters.network.cfsolve import identity as query
+
+    return query()
+
+
+def query_identity() -> CfSolveResult:
+    """
+    查询配置的 cfsolve profile 对应的解盾身份，失败时带出错误码而不是折叠成 None。
+
+    需要按失败原因分流的插件用这个入口：`not_configured` / `unknown_profile` 是要改配置的持久类，
+    `service_unreachable` / `invalid_response` 是可重试的瞬时类；只关心身份本身的插件仍用 `identity()`。
+    成功时 `user_agent` 与 `identity()` 给出的逐字相同。
+
+    :return: 身份查询结果；成功时带出 profile 的 User-Agent，失败时带出错误码与可重试性，不抛异常
+    """
+    from app.adapters.network.cfsolve import query_identity as query
 
     return query()
 

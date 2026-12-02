@@ -239,6 +239,49 @@ def test_sdk_cloudflare_identity_is_none_when_service_is_unreachable(cfsolve_set
     assert identity is None
 
 
+def test_sdk_cloudflare_query_identity_keeps_code_and_retryable_when_failing(
+    cfsolve_settings: _Settings,
+) -> None:
+    """
+    身份查询的带码入口原样交回适配器的错误码与可重试性，让插件能区分配置问题与服务不可达。
+    """
+    http = _CfSolveHttp()
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http):
+        unreachable = cloudflare_sdk.query_identity()
+
+    assert unreachable.ok is False
+    assert unreachable.code == "service_unreachable"
+    assert unreachable.retryable is True
+
+    cfsolve_settings.values["CFSOLVE_PROFILE"] = "chrome-999-nowhere"
+    http = _CfSolveHttp(**{"/": _INDEX_BODY})
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http):
+        unknown_profile = cloudflare_sdk.query_identity()
+
+    assert unknown_profile.ok is False
+    assert unknown_profile.code == "unknown_profile"
+    assert unknown_profile.retryable is False
+
+
+def test_sdk_cloudflare_query_identity_matches_identity_when_succeeding(cfsolve_settings: _Settings) -> None:
+    """
+    身份查询成功时带码入口与 `identity()` 给出同一 profile 与逐字 User-Agent，插件两条路径拿到同一身份。
+    """
+    http = _CfSolveHttp(**{"/": _INDEX_BODY})
+
+    with patch("app.adapters.network.cfsolve.RequestUtils", http):
+        result = cloudflare_sdk.query_identity()
+        identity = cloudflare_sdk.identity()
+
+    assert result.ok is True and result.code == ""
+    assert result.user_agent == _SOLVED_USER_AGENT
+    # 插件两条路径拿到的是同一身份。
+    assert identity is not None and identity.user_agent == result.user_agent
+    assert identity.profile == "chrome-158-windows"
+
+
 def test_sdk_cloudflare_proxy_url_resolves_global_proxy(cfsolve_settings: _Settings) -> None:
     """
     代理解析回退全局代理设置，给插件构造自己的请求代理。
@@ -369,6 +412,11 @@ def test_sdk_cloudflare_exports_adapter_types_by_identity() -> None:
     assert cloudflare_sdk.CfSolveIdentity is cfsolve.CfSolveIdentity
     assert cloudflare_sdk.ClearanceSolution is cfsolve.ClearanceSolution
     assert cloudflare_sdk.TurnstileSolution is cfsolve.TurnstileSolution
+    # 公开契约：四个结果类型 + 五个直传函数；插件按 __all__ 判断可用能力。
+    assert cloudflare_sdk.__all__ == [
+        "ClearanceSolution", "CfSolveIdentity", "CfSolveResult", "TurnstileSolution",
+        "identity", "proxy_url", "query_identity", "solve_clearance", "solve_turnstile",
+    ]
 
 
 def test_sdk_cloudflare_facade_defines_no_types_and_sends_no_requests() -> None:
