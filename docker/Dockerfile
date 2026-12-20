@@ -275,11 +275,16 @@ RUN set -eu; \
 # 准备镜像内置插件
 FROM prepare_payload AS prepare_plugins
 
+# 插件仓默认仍是上游 jxxghp/MoviePilot-Plugins（release / beta 工作流不传此参数，行为不变）。
+# fork 镜像工作流（fork-image.yml）传入自己的仓库，让镜像内置的插件层与 fork 的插件市场一致；
+# 否则内置的是上游当天的版本，UI 里装好的 fork 高版本会在容器重建后被它静默替换（宿主启动同步只补缺失插件）。
+ARG MOVIEPILOT_PLUGINS_REPO="jxxghp/MoviePilot-Plugins"
 ARG MOVIEPILOT_PLUGINS_REF="main"
 
 RUN set -eu; \
+    test -n "${MOVIEPILOT_PLUGINS_REPO}"; \
     test -n "${MOVIEPILOT_PLUGINS_REF}"; \
-    curl -fsSL "https://github.com/jxxghp/MoviePilot-Plugins/archive/${MOVIEPILOT_PLUGINS_REF}.zip" -o /tmp/plugins.zip; \
+    curl -fsSL "https://github.com/${MOVIEPILOT_PLUGINS_REPO}/archive/${MOVIEPILOT_PLUGINS_REF}.zip" -o /tmp/plugins.zip; \
     busybox unzip -q /tmp/plugins.zip -d /tmp/plugins-src; \
     plugin_root="$(find /tmp/plugins-src -mindepth 1 -maxdepth 1 -type d -print -quit)"; \
     test -n "${plugin_root}"; \

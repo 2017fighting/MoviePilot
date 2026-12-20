@@ -1,8 +1,9 @@
 name: Fork Image (GHCR)
 
 # 在 fork 上手动构建镜像并推到 ghcr.io/<owner>/moviepilot。
-# 与 build-v3.yml 的区别：只推 GHCR、不碰 DockerHub、不建 tag、不发 Release；
-# 插件层沿用上游 jxxghp/MoviePilot-Plugins（插件市场地址可在网页上改成 fork）。
+# 与 build-v3.yml 的区别：只推 GHCR、不碰 DockerHub、不建 tag、不发 Release。
+# 插件层改为从本 fork 的 2017fighting/MoviePilot-Plugins 拉（见下方 PLUGINS_REPO 注释）；
+# 上游 jxxghp 的那份不再烧进镜像。
 
 on:
   workflow_dispatch:
@@ -62,7 +63,15 @@ jobs:
           FRONTEND_VERSION: ${{ steps.release_version.outputs.frontend_version }}
         run: |
           set -euo pipefail
-          plugins_revision=$(git ls-remote https://github.com/jxxghp/MoviePilot-Plugins.git refs/heads/main | awk '{print $1}')
+          # 插件层来源。此前这里固定拉 jxxghp/MoviePilot-Plugins 的 main，于是镜像里烧进去的
+          # AutoSignIn 永远是上游当天的版本（2026-12-02 的构建烧的是 3.0.18），而本 fork
+          # 发的 3.0.19+ 只在 GitHub 上，进不了镜像。后果：在 UI 里装好 fork 的高版本后，
+          # 一旦 pod / 容器重建，/app/app/plugins 回到镜像层，宿主启动同步只补缺失插件
+          # （sync.py：「版本更新由用户操作触发」）—— 内置的旧版被原样加载，用户装的版本静默回退。
+          # 改从本 fork 拉后，镜像内置的就是 fork 的最新 main，与插件市场里 fork 那一列一致。
+          # 注意：这只是让「内置副本」不再落后；要让新发布的插件版本进镜像仍需重新构建。
+          PLUGINS_REPO=2017fighting/MoviePilot-Plugins
+          plugins_revision=$(git ls-remote "https://github.com/${PLUGINS_REPO}.git" refs/heads/main | awk '{print $1}')
           resources_revision=$(git ls-remote https://github.com/jxxghp/MoviePilot-Resources.git refs/heads/main | awk '{print $1}')
           frontend_release_id=$(gh api "repos/jxxghp/MoviePilot-Frontend/releases/tags/${FRONTEND_VERSION}" --jq '.id')
           [[ "$frontend_release_id" =~ ^[0-9]+$ ]]
@@ -76,6 +85,7 @@ jobs:
           esac
           [[ "$frontend_sha256" =~ ^[0-9a-f]{64}$ ]]
           {
+            echo "plugins_repo=$PLUGINS_REPO"
             echo "plugins_revision=$plugins_revision"
             echo "resources_revision=$resources_revision"
             echo "frontend_digest=$frontend_digest"
@@ -137,6 +147,7 @@ jobs:
           build-args: |
             MOVIEPILOT_FRONTEND_VERSION=${{ steps.release_version.outputs.frontend_version }}
             MOVIEPILOT_FRONTEND_SHA256=${{ steps.payloads.outputs.frontend_sha256 }}
+            MOVIEPILOT_PLUGINS_REPO=${{ steps.payloads.outputs.plugins_repo }}
             MOVIEPILOT_PLUGINS_REF=${{ steps.payloads.outputs.plugins_revision }}
             MOVIEPILOT_RESOURCES_REF=${{ steps.payloads.outputs.resources_revision }}
             MOVIEPILOT_PYTHON_VARIANT=${{ inputs.python_variant }}
@@ -147,6 +158,7 @@ jobs:
             org.moviepilot.source-revision=${{ github.sha }}
             org.moviepilot.frontend-version=${{ steps.release_version.outputs.frontend_version }}
             org.moviepilot.frontend-digest=${{ steps.payloads.outputs.frontend_digest }}
+            org.moviepilot.plugins-repo=${{ steps.payloads.outputs.plugins_repo }}
             org.moviepilot.plugins-revision=${{ steps.payloads.outputs.plugins_revision }}
             org.moviepilot.resources-revision=${{ steps.payloads.outputs.resources_revision }}
           cache-from: |
